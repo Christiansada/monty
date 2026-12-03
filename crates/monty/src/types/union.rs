@@ -13,21 +13,18 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::{
-    builtins::{Builtins, BuiltinsFunctions},
+    builtins::Builtins,
     bytecode::{CallResult, VM},
     defer_drop,
     exception_private::{ExcType, ExcTypeExt, RunResult},
     hash::{HashValue, hash_one},
-    heap::{
-        ContainsHeap, DropGuard, DropWithContext, HeapData, HeapId, HeapItem, HeapObjectRead, HeapPayload,
-        HeapReadOutput,
-    },
+    heap::{ContainsHeap, DropGuard, DropWithContext, HeapData, HeapId, HeapItem, HeapObjectRead, HeapPayload},
     intern::StaticStrings,
     types::{
-        BuiltinType, LazyHeapSet, PyTrait, Type, generic_alias::repr_type_arg, list::repr_should_truncate,
-        tuple::allocate_tuple,
+        LazyHeapSet, PyTrait, Tuple, Type, TypeRef, generic_alias::repr_type_arg, list::repr_should_truncate,
+        str::PyStr, tuple::allocate_tuple,
     },
-    value::{EitherStr, VALUE_SIZE, Value},
+    value::{VALUE_SIZE, Value},
 };
 
 /// A union of two or more members, such as `int | None`.
@@ -147,7 +144,7 @@ impl Union {
             Ok(flat.remove(0))
         } else {
             let args = allocate_tuple(SmallVec::from_vec(flat), vm.heap);
-            Ok(Value::Ref(vm.heap.allocate(HeapData::Union(Self { args }))))
+            Ok(Value::allocate(Self { args }, vm.heap))
         }
     }
 
@@ -193,7 +190,7 @@ impl Union {
 /// `None` is stored as `NoneType`, which is what `__args__` reports.
 fn push_unique(flat: &mut Vec<Value>, member: &Value, vm: &mut VM<'_>) -> RunResult<()> {
     let member = match member {
-        Value::None => Value::Builtin(Builtins::Type(BuiltinType::NoneType)),
+        Value::None => Value::Builtin(Builtins::Type(Type::NoneType)),
         other => other.clone_with_heap(vm),
     };
     defer_drop!(member, vm);
@@ -214,9 +211,7 @@ fn push_unique(flat: &mut Vec<Value>, member: &Value, vm: &mut VM<'_>) -> RunRes
 fn operand_kind(value: &Value, vm: &VM<'_>) -> Option<Operand> {
     match value {
         Value::None => Some(Operand::NoneValue),
-        Value::Builtin(Builtins::Type(_) | Builtins::ExcType(_) | Builtins::Function(BuiltinsFunctions::Type)) => {
-            Some(Operand::TypeLike)
-        }
+        Value::Builtin(Builtins::Type(_)) => Some(Operand::TypeLike),
         // `typing.Any`, `typing.List` and the other forms all define `__or__`.
         Value::Marker(marker) if marker.py_type() == Type::SpecialForm => Some(Operand::TypeLike),
         Value::Ref(id) => match vm.heap.get(*id) {
@@ -281,17 +276,13 @@ impl<'h> HeapObjectRead<'h, Union> {
 }
 
 impl<'h> PyTrait<'h> for HeapObjectRead<'h, Union> {
-    fn py_type(&self, _: &VM<'h>) -> Type {
-        Type::Union
-    }
-
-    fn py_len(&self, _: &VM<'h>) -> Option<usize> {
-        None
+    fn py_type(&self, _: &VM<'h>) -> TypeRef {
+        Type::Union.into()
     }
 
     /// Two unions are equal when they have the same members in any order.
     fn py_eq_impl(&self, other: &Value, vm: &mut VM<'h>) -> RunResult<Option<bool>> {
-        let Some(HeapReadOutput::Union(other)) = other.read_heap(vm) else {
+        let Some(other) = other.read_as::<Union>(vm.heap) else {
             return Ok(None);
         };
         let args = self.get(vm.heap).args(vm.heap);
@@ -358,7 +349,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, Union> {
         let vm = &mut *guard;
         let args = self.get(vm.heap).args(vm.heap);
         defer_drop!(args, vm);
-        let Some(HeapReadOutput::Tuple(args)) = args.read_heap(vm) else {
+        let Some(args) = args.read_as::<Tuple>(vm.heap) else {
             unreachable!("Union::args is always a tuple")
         };
         let count = args.get(vm.heap).as_slice().len();
@@ -372,7 +363,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, Union> {
             }
             let member = args.clone_item(index, vm);
             defer_drop!(member, vm);
-            if matches!(member, Value::Builtin(Builtins::Type(BuiltinType::NoneType))) {
+            if matches!(member, Value::Builtin(Builtins::Type(Type::NoneType))) {
                 f.write_str("None")?;
             } else {
                 repr_type_arg(member, f, vm, heap_ids)?;
@@ -384,12 +375,12 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, Union> {
     /// `__args__`, `__origin__` (the `typing.Union` type) and `__parameters__`
     /// (always `()`); nothing is delegated, so any other name is an
     /// `AttributeError` on the union.
-    fn py_getattr(&self, attr: &EitherStr, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {
-        match attr.static_string(vm.interns) {
+    fn py_getattr(&self, attr: &PyStr<'h>, vm: &mut VM<'h>) -> RunResult<Option<CallResult>> {
+        match attr.static_string(vm) {
             Some(StaticStrings::DunderArgs) => Ok(Some(CallResult::Value(self.get(vm.heap).args(vm.heap)))),
-            Some(StaticStrings::DunderOrigin) => Ok(Some(CallResult::Value(Value::Builtin(Builtins::Type(
-                BuiltinType::Union,
-            ))))),
+            Some(StaticStrings::DunderOrigin) => {
+                Ok(Some(CallResult::Value(Value::Builtin(Builtins::Type(Type::Union)))))
+            }
             Some(StaticStrings::DunderParameters) => Ok(Some(CallResult::Value(vm.heap.get_empty_tuple()))),
             _ => Ok(None),
         }

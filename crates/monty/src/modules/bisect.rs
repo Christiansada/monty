@@ -6,21 +6,21 @@ use crate::{
     defer_drop,
     exception_private::{ExcType, ExcTypeExt, RunResult},
     expressions::CmpOperator,
-    heap::HeapReadOutput,
     intern::StaticStrings,
     modules::ModuleFunctions,
-    types::{Module, PyTrait, Type},
-    value::{EitherStr, Value},
+    types::{Module, PyTrait, Range, Type, str::PyStr},
+    value::Value,
 };
 
 /// The aliases share the same callable value as their canonical function.
+#[monty_macros::explicit_discriminants(checksum = 0xf2cb_3563_78c3_d9db)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, serde::Serialize, serde::Deserialize)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum BisectFunctions {
-    BisectLeft,
-    BisectRight,
-    InsortLeft,
-    InsortRight,
+    BisectLeft = 0,
+    BisectRight = 1,
+    InsortLeft = 2,
+    InsortRight = 3,
 }
 
 /// Creates the module and its two aliases.
@@ -132,7 +132,7 @@ pub(super) fn call(vm: &mut VM<'_>, function: BisectFunctions, args: ArgValues) 
         let argument = x.clone_with_heap(vm);
         let result = a.py_value(vm).py_call_attr(
             vm,
-            &EitherStr::Interned(vm.interns.intern_static(StaticStrings::Insert)),
+            &PyStr::Interned(vm.interns.intern_static(StaticStrings::Insert)),
             ArgValues::Two(Value::Int(index), argument),
         )?;
         let CallResult::Value(result) = result else {
@@ -154,11 +154,11 @@ fn search(vm: &mut VM<'_>, a: &Value, x: &Value, bounds: (i64, i64), key: &Value
     if hi == -1 {
         // Ranges can exceed usize without allocating elements. Use their exact
         // length so Monty's fixed i64 index limit also applies on 32-bit wasm.
-        hi = if let Some(HeapReadOutput::Range(range)) = a.read_heap(vm) {
+        hi = if let Some(range) = a.read_as::<Range>(vm.heap) {
             i64::try_from(range.get(vm.heap).len_i128()).map_err(|_| ExcType::overflow_c_ssize_t())?
         } else {
             let len = a
-                .py_len(vm)
+                .py_len(vm)?
                 .ok_or_else(|| ExcType::type_error_no_len(&a.py_type_name(vm)))?;
             i64::try_from(len).map_err(|_| ExcType::overflow_c_ssize_t())?
         };
@@ -198,8 +198,12 @@ fn search(vm: &mut VM<'_>, a: &Value, x: &Value, bounds: (i64, i64), key: &Value
 /// shortcuts (including NaNs) and reports errors on the offending elements.
 fn less_than(vm: &mut VM<'_>, a: &Value, b: &Value) -> RunResult<bool> {
     if !matches!(
-        (a.py_type(vm), b.py_type(vm)),
-        (Type::List, Type::List) | (Type::Tuple | Type::NamedTuple, Type::Tuple | Type::NamedTuple)
+        (a.py_type(vm).native(), b.py_type(vm).native()),
+        (Some(Type::List), Some(Type::List))
+            | (
+                Some(Type::Tuple | Type::NamedTuple),
+                Some(Type::Tuple | Type::NamedTuple)
+            )
     ) {
         return vm.cmp_values(CmpOperator::Lt, a, b);
     }
@@ -207,8 +211,8 @@ fn less_than(vm: &mut VM<'_>, a: &Value, b: &Value) -> RunResult<bool> {
     let vm = &mut *guard;
     let mut i = 0;
     loop {
-        let a_len = a.py_len(vm).expect("sequence has length");
-        let b_len = b.py_len(vm).expect("sequence has length");
+        let a_len = a.py_len(vm)?.expect("sequence has length");
+        let b_len = b.py_len(vm)?.expect("sequence has length");
         if i >= a_len.min(b_len) {
             return Ok(a_len < b_len);
         }

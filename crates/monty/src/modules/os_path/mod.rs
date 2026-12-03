@@ -26,17 +26,14 @@ use crate::{
     bytecode::{CallResult, VM},
     defer_drop, defer_drop_mut,
     exception_private::{ExcType, ExcTypeExt, RunError, RunResult},
-    heap::{Heap, HeapData},
+    heap::Heap,
     intern::{StaticStrings, StringId},
     modules::{
         ModuleFunctions,
         os::{PathAccepts, PathArgError, extract_accepted_path, extract_os_path},
     },
-    os_dispatch::{
-        PreConversionEffect, Reshaped, bool_reply, invalid_reply, stat_result_field, value_to_owned_bytes,
-        value_to_owned_string,
-    },
-    types::{Bytes, Module, PyTrait, Slice, Type, allocate_tuple, collect_iterable, str::allocate_string},
+    os_dispatch::{PreConversionEffect, Reshaped, bool_reply, invalid_reply, stat_result_field, value_to_owned_string},
+    types::{Bytes, Module, PyTrait, Slice, Type, TypeRef, allocate_tuple, collect_iterable},
     value::Value,
     virtual_path::posix_join,
 };
@@ -44,40 +41,41 @@ use crate::{
 pub(crate) mod posix;
 
 /// `os.path` module functions.
+#[monty_macros::explicit_discriminants(checksum = 0x5cce_0efe_d771_be47)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, serde::Serialize, serde::Deserialize)]
 #[strum(serialize_all = "lowercase")]
 pub(crate) enum OsPathFunctions {
-    Abspath,
-    Basename,
-    Commonpath,
-    Commonprefix,
-    Dirname,
-    Exists,
-    Expanduser,
-    Expandvars,
-    Getatime,
-    Getctime,
-    Getmtime,
-    Getsize,
-    Isabs,
-    Isdevdrive,
-    Isdir,
-    Isfile,
-    Isjunction,
-    Islink,
-    Ismount,
-    Join,
-    Lexists,
-    Normcase,
-    Normpath,
-    Realpath,
-    Relpath,
-    Samefile,
-    Samestat,
-    Split,
-    Splitdrive,
-    Splitext,
-    Splitroot,
+    Abspath = 0,
+    Basename = 1,
+    Commonpath = 2,
+    Commonprefix = 3,
+    Dirname = 4,
+    Exists = 5,
+    Expanduser = 6,
+    Expandvars = 7,
+    Getatime = 8,
+    Getctime = 9,
+    Getmtime = 10,
+    Getsize = 11,
+    Isabs = 12,
+    Isdevdrive = 13,
+    Isdir = 14,
+    Isfile = 15,
+    Isjunction = 16,
+    Islink = 17,
+    Ismount = 18,
+    Join = 19,
+    Lexists = 20,
+    Normcase = 21,
+    Normpath = 22,
+    Realpath = 23,
+    Relpath = 24,
+    Samefile = 25,
+    Samestat = 26,
+    Split = 27,
+    Splitdrive = 28,
+    Splitext = 29,
+    Splitroot = 30,
 }
 
 /// Creates the `os.path` module (named `posixpath`, as CPython's is).
@@ -215,7 +213,7 @@ fn join(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
         match PathText::fspath(part, vm) {
             Ok(text) if text.is_bytes == parts[0].is_bytes => parts.push(text),
             _ => {
-                let kinds = iter::once(parts[0].py_type()).chain(p.iter().map(|arg| arg.py_type_heap(vm.heap)));
+                let kinds = iter::once(parts[0].py_type().into()).chain(p.iter().map(|arg| arg.py_type_heap(vm.heap)));
                 return Err(check_arg_types("join", kinds, vm));
             }
         }
@@ -391,7 +389,7 @@ fn abspath(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     let AbspathArgs { path } = AbspathArgs::from_args(args, vm)?;
     defer_drop!(path, vm);
     let text = PathText::fspath(path, vm)?;
-    Ok(text.allocate(posix::abspath(vm.env.cwd.as_bytes(), &text.bytes), vm.heap))
+    Ok(text.allocate(posix::abspath(vm.cwd.as_bytes(), &text.bytes), vm.heap))
 }
 
 /// `os.path.relpath(path, start=None)` argument shape.
@@ -425,7 +423,7 @@ fn relpath(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     if start_text.is_bytes != path_text.is_bytes {
         return Err(ExcType::type_error_mixed_path_components());
     }
-    let relative = posix::relpath(vm.env.cwd.as_bytes(), &path_text.bytes, &start_text.bytes);
+    let relative = posix::relpath(vm.cwd.as_bytes(), &path_text.bytes, &start_text.bytes);
     Ok(path_text.allocate(relative, vm.heap))
 }
 
@@ -474,11 +472,11 @@ fn commonprefix(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     let CommonprefixArgs { m } = CommonprefixArgs::from_args(args, vm)?;
     defer_drop!(m, vm);
     if !m.py_bool(vm)? {
-        return Ok(allocate_string("", vm.heap));
+        return Ok(Value::from_str("", vm.heap));
     }
     let first = m.py_getitem(&Value::Int(0), vm)?;
     defer_drop!(first, vm);
-    let nested = matches!(first.py_type_heap(vm.heap), Type::List | Type::Tuple);
+    let nested = matches!(first.py_type_heap(vm.heap).native(), Some(Type::List | Type::Tuple));
     let raw_items = collect_iterable(m, vm)?;
     defer_drop!(raw_items, vm);
     // Guarded before conversion so a later `os.fspath` failure releases the
@@ -515,21 +513,21 @@ fn extreme<'a>(items: &'a [Value], is_min: bool, vm: &mut VM<'_>) -> RunResult<&
 /// anything else is iterated and indexed like CPython does it (so a dict's
 /// int keys raise `TypeError`), with `==` on the elements.
 fn common_leading_slice(s1: &Value, s2: &Value, vm: &mut VM<'_>) -> RunResult<Value> {
-    match (s1.py_type_heap(vm.heap), s2.py_type_heap(vm.heap)) {
-        (Type::Str, Type::Str) => {
-            let a = value_to_owned_string(s1, vm.heap, vm.interns).expect("checked str");
-            let b = value_to_owned_string(s2, vm.heap, vm.interns).expect("checked str");
+    match (s1.py_type_heap(vm.heap).native(), s2.py_type_heap(vm.heap).native()) {
+        (Some(Type::Str), Some(Type::Str)) => {
+            let a = s1.as_str(vm).expect("checked str");
+            let b = s2.as_str(vm).expect("checked str");
             let mismatch = a.char_indices().zip(b.chars()).find(|((_, x), y)| x != y);
             Ok(match mismatch {
-                Some(((end, _), _)) => allocate_string(&a[..end], vm.heap),
+                Some(((end, _), _)) => Value::from_str(&a[..end], vm.heap),
                 None => s1.clone_with_heap(vm),
             })
         }
-        (Type::Bytes, Type::Bytes) => {
-            let a = value_to_owned_bytes(s1, vm.heap, vm.interns).expect("checked bytes");
-            let b = value_to_owned_bytes(s2, vm.heap, vm.interns).expect("checked bytes");
-            Ok(match a.iter().zip(&b).position(|(x, y)| x != y) {
-                Some(end) => Value::Ref(vm.heap.allocate(HeapData::Bytes(Bytes::new(a[..end].to_vec())))),
+        (Some(Type::Bytes), Some(Type::Bytes)) => {
+            let a = s1.as_bytes(vm).expect("checked bytes");
+            let b = s2.as_bytes(vm).expect("checked bytes");
+            Ok(match a.iter().zip(b).position(|(x, y)| x != y) {
+                Some(end) => Value::allocate(Bytes::new(a[..end].to_vec()), vm.heap),
                 None => s1.clone_with_heap(vm),
             })
         }
@@ -548,7 +546,7 @@ fn common_leading_slice(s1: &Value, s2: &Value, vm: &mut VM<'_>) -> RunResult<Va
             match mismatch {
                 Some(end) => {
                     let stop = i64::try_from(end).expect("sequence index fits i64");
-                    let slice = Value::Ref(vm.heap.allocate(HeapData::Slice(Slice::new(None, Some(stop), None))));
+                    let slice = Value::allocate(Slice::new(None, Some(stop), None), vm.heap);
                     defer_drop!(slice, vm);
                     s1.py_getitem(slice, vm)
                 }
@@ -1002,7 +1000,7 @@ fn realpath(vm: &mut VM<'_>, args: ArgValues) -> RunResult<CallResult> {
         return Err(ExcType::type_error_os_path("lstat", "path", accepted, "bytes"));
     }
     if text.bytes.is_empty() {
-        Ok(CallResult::Value(allocate_string(&*vm.env.cwd, vm.heap)))
+        Ok(CallResult::Value(Value::from_str(vm.cwd.as_ref(), vm.heap)))
     } else {
         let path = String::from_utf8(text.bytes).expect("str input");
         Ok(CallResult::OsCallWithEffect {
@@ -1183,8 +1181,11 @@ impl PathText {
                 bytes: text.into_bytes(),
                 is_bytes: false,
             })
-        } else if let Some(bytes) = value_to_owned_bytes(value, vm.heap, vm.interns) {
-            Ok(Self { bytes, is_bytes: true })
+        } else if let Some(bytes) = value.as_bytes(vm) {
+            Ok(Self {
+                bytes: bytes.to_vec(),
+                is_bytes: true,
+            })
         } else {
             Err(type_error(&value.py_type_name_heap(vm.heap, vm.interns)))
         }
@@ -1223,10 +1224,10 @@ impl PathText {
 /// `bytes` as a `bytes` value, or as the `str` it was sliced from.
 fn allocate_text(bytes: Vec<u8>, is_bytes: bool, heap: &Heap) -> Value {
     if is_bytes {
-        Value::Ref(heap.allocate(HeapData::Bytes(Bytes::new(bytes))))
+        Value::allocate(Bytes::new(bytes), heap)
     } else {
         let text = String::from_utf8(bytes).expect("path algorithms split at ASCII separators, preserving UTF-8");
-        allocate_string(text, heap)
+        Value::from_str(text, heap)
     }
 }
 
@@ -1235,10 +1236,10 @@ fn allocate_text(bytes: Vec<u8>, is_bytes: bool, heap: &Heap) -> Value {
 /// `str` nor `bytes` is named, else the arguments mixed `str` and `bytes`.
 /// Callers pass the type `os.fspath` produced for the arguments CPython
 /// rebinds before the check, and the raw type (a `Path` included) otherwise.
-fn check_arg_types(func: &str, kinds: impl IntoIterator<Item = Type>, vm: &VM<'_>) -> RunError {
+fn check_arg_types(func: &str, kinds: impl IntoIterator<Item = TypeRef>, vm: &VM<'_>) -> RunError {
     for kind in kinds {
         match kind {
-            Type::Str | Type::Bytes => {}
+            TypeRef::Native(Type::Str | Type::Bytes) => {}
             other => return ExcType::type_error_path_argument(func, &other.dunder_name(vm.heap, vm.interns)),
         }
     }

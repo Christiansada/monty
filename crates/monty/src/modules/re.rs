@@ -27,6 +27,7 @@
 //! - `re.IGNORECASE` / `re.I` — case-insensitive matching (value: 2)
 //! - `re.MULTILINE` / `re.M` — `^`/`$` match at line boundaries (value: 8)
 //! - `re.DOTALL` / `re.S` — `.` matches newlines (value: 16)
+//! - `re.VERBOSE` / `re.X` — whitespace and `#` comments in the pattern are ignored (value: 64)
 //! - `re.ASCII` / `re.A` — ASCII-only matching for `\w`, `\d`, `\s` (value: 256)
 //! - `re.PatternError` / `re.error` — exception type for invalid patterns
 
@@ -40,13 +41,13 @@ use crate::{
     bytecode::{CallResult, VM},
     defer_drop, defer_drop_mut,
     exception_private::{ExcType, ExcTypeExt, RunResult},
-    heap::{ContainsHeap, DropWithContext, Heap, HeapData},
+    heap::{ContainsHeap, DropWithContext, Heap},
     intern::StaticStrings,
     modules::ModuleFunctions,
+    resource_checks::check_estimated_size,
     types::{
-        BoundedCompileError, BuiltinType, Module, RePattern, Type,
+        BoundedCompileError, Module, RePattern, Type,
         re_pattern::{extract_count, extract_maxsplit, translate_replacement},
-        str::allocate_string,
     },
     value::Value,
 };
@@ -59,33 +60,36 @@ pub(crate) const IGNORECASE: u16 = 2;
 pub(crate) const MULTILINE: u16 = 8;
 /// Python regex flag: `.` matches newlines.
 pub(crate) const DOTALL: u16 = 16;
+/// Python regex flag: whitespace and `#` comments outside classes are ignored.
+pub(crate) const VERBOSE: u16 = 64;
 /// Python regex flag: ASCII-only matching for `\w`, `\b`, `\d`, `\s`.
 pub(crate) const ASCII: u16 = 256;
 
 /// Module-level `re` functions (`re.search(pattern, string)`, …), as opposed to the
 /// methods on a compiled `re.Pattern`. String patterns go through
 /// [`RePatternCache`], so repeated calls usually avoid recompiling.
+#[monty_macros::explicit_discriminants(checksum = 0xc297_04ae_1a6d_8963)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, serde::Serialize, serde::Deserialize)]
 #[strum(serialize_all = "lowercase")]
 pub(crate) enum ReFunctions {
     /// `re.compile(pattern, flags=0)` — compile a pattern into a `re.Pattern` object.
-    Compile,
+    Compile = 0,
     /// `re.search(pattern, string, flags=0)` — find first match anywhere in the string.
-    Search,
+    Search = 1,
     /// `re.match(pattern, string, flags=0)` — match anchored at the start.
-    Match,
+    Match = 2,
     /// `re.fullmatch(pattern, string, flags=0)` — match the entire string.
-    Fullmatch,
+    Fullmatch = 3,
     /// `re.findall(pattern, string, flags=0)` — return all non-overlapping matches.
-    Findall,
+    Findall = 4,
     /// `re.sub(pattern, repl, string, count=0, flags=0)` — substitute matches.
-    Sub,
+    Sub = 5,
     /// `re.split(pattern, string, maxsplit=0, flags=0)` — split string by pattern.
-    Split,
+    Split = 6,
     /// `re.finditer(pattern, string, flags=0)` — return a list of all matches.
-    Finditer,
+    Finditer = 7,
     /// `re.escape(pattern)` — escape all non-alphanumeric characters in pattern.
-    Escape,
+    Escape = 8,
 }
 
 /// Creates the `re` module: every [`ReFunctions`] variant plus the flag
@@ -148,31 +152,33 @@ pub fn create_module(vm: &mut VM<'_>) -> Module {
     module.set_attr(StaticStrings::AsciiM, Value::Int(i64::from(MULTILINE)), vm);
     module.set_attr(StaticStrings::DotallFlag, Value::Int(i64::from(DOTALL)), vm);
     module.set_attr(StaticStrings::AsciiS, Value::Int(i64::from(DOTALL)), vm);
+    module.set_attr(StaticStrings::VerboseFlag, Value::Int(i64::from(VERBOSE)), vm);
+    module.set_attr(StaticStrings::AsciiX, Value::Int(i64::from(VERBOSE)), vm);
     module.set_attr(StaticStrings::AsciiFlag, Value::Int(i64::from(ASCII)), vm);
     module.set_attr(StaticStrings::AsciiA, Value::Int(i64::from(ASCII)), vm);
 
     // Exception types
     module.set_attr(
         StaticStrings::PatternError,
-        Value::Builtin(Builtins::ExcType(ExcType::RePatternError)),
+        Value::Builtin(Builtins::Type(Type::RePatternError)),
         vm,
     );
     // `re.error` is the historical alias for `re.PatternError` (still widely used)
     module.set_attr(
         StaticStrings::Error,
-        Value::Builtin(Builtins::ExcType(ExcType::RePatternError)),
+        Value::Builtin(Builtins::Type(Type::RePatternError)),
         vm,
     );
 
     // Constructed types
     module.set_attr(
         StaticStrings::PatternClass,
-        Value::Builtin(Builtins::Type(BuiltinType::RePattern)),
+        Value::Builtin(Builtins::Type(Type::RePattern)),
         vm,
     );
     module.set_attr(
         StaticStrings::MatchClass,
-        Value::Builtin(Builtins::Type(BuiltinType::ReMatch)),
+        Value::Builtin(Builtins::Type(Type::ReMatch)),
         vm,
     );
 
@@ -203,9 +209,7 @@ fn call_compile(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     match resolve_pattern(pattern, flags, vm)? {
         // Clone out of the shared cache entry: the returned `re.Pattern` is the
         // user's own object, independent of the cache.
-        ResolvedPattern::Cached(compiled) => Ok(Value::Ref(
-            vm.heap.allocate(HeapData::RePattern(Box::new((*compiled).clone()))),
-        )),
+        ResolvedPattern::Cached(compiled) => Ok(Value::allocate((*compiled).clone(), vm.heap)),
         // Ownership of the extracted value transfers straight to the caller,
         // so the refcount taken at argument extraction is the caller's.
         ResolvedPattern::Heap(value) => Ok(value),
@@ -494,8 +498,8 @@ impl PatternArg {
     /// Coerces the raw `pattern` value, consuming it on every path (the
     /// `Compiled` variant transfers ownership in rather than dropping).
     fn extract(value: Value, vm: &mut VM<'_>) -> RunResult<Self> {
-        if let Some(either) = value.as_either_str(vm.heap) {
-            let pattern = either.into_string(vm.interns);
+        if let Some(text) = value.as_str(vm) {
+            let pattern = text.to_owned();
             value.drop_with(vm);
             Ok(Self::Str(pattern))
         } else if value.py_type_heap(vm.heap) == Type::RePattern {
@@ -567,15 +571,9 @@ impl ResolvedPattern {
     fn get<'a>(&'a self, heap: &'a Heap) -> &'a RePattern {
         match self {
             Self::Cached(pattern) => pattern,
-            Self::Heap(value) => {
-                let Value::Ref(heap_id) = value else {
-                    unreachable!("ResolvedPattern::Heap always holds a heap ref")
-                };
-                match heap.get(*heap_id) {
-                    HeapData::RePattern(pattern) => pattern,
-                    _ => unreachable!("ResolvedPattern::Heap always points at a re.Pattern"),
-                }
-            }
+            Self::Heap(value) => value
+                .get_as::<RePattern>(heap)
+                .expect("ResolvedPattern::Heap always points at a re.Pattern"),
         }
     }
 }
@@ -754,7 +752,10 @@ fn call_escape(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
         )));
     };
 
-    let mut result = String::with_capacity(text.len() * 2);
+    // At most one backslash per char, so the reservation is the result's upper bound.
+    let capacity = text.len().saturating_mul(2);
+    check_estimated_size(capacity, &vm.heap.tracker)?;
+    let mut result = String::with_capacity(capacity);
     for c in text.chars() {
         if should_escape(c) {
             result.push('\\');
@@ -762,7 +763,7 @@ fn call_escape(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
         result.push(c);
     }
 
-    Ok(allocate_string(result, vm.heap))
+    Ok(Value::from_str(result, vm.heap))
 }
 
 /// Returns whether a character should be escaped by `re.escape()`.

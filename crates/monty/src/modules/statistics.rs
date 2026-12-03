@@ -22,7 +22,7 @@ use crate::{
     bytecode::VM,
     defer_drop,
     exception_private::{ExcType, ExcTypeExt, RunError, RunResult},
-    heap::{DropGuard, HeapData, HeapReadOutput},
+    heap::{DropGuard, HeapReadOutput},
     intern::StaticStrings,
     modules::{ModuleFunctions, collections::counter_init, math},
     resource_checks::try_vec_with_capacity,
@@ -36,21 +36,22 @@ use crate::{
 };
 
 /// The functions of the `statistics` module.
+#[monty_macros::explicit_discriminants(checksum = 0xfb2d_44e2_bb70_c85c)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, serde::Serialize, serde::Deserialize)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum StatisticsFunctions {
-    Mean,
-    Fmean,
-    Median,
-    MedianLow,
-    MedianHigh,
-    Mode,
-    Multimode,
-    Pstdev,
-    Pvariance,
-    Stdev,
-    Variance,
-    Quantiles,
+    Mean = 0,
+    Fmean = 1,
+    Median = 2,
+    MedianLow = 3,
+    MedianHigh = 4,
+    Mode = 5,
+    Multimode = 6,
+    Pstdev = 7,
+    Pvariance = 8,
+    Stdev = 9,
+    Variance = 10,
+    Quantiles = 11,
 }
 
 /// Creates the module and its `StatisticsError` exception type.
@@ -74,7 +75,7 @@ pub fn create_module(vm: &mut VM<'_>) -> Module {
     }
     module.set_attr(
         StaticStrings::StatisticsError,
-        Value::Builtin(Builtins::ExcType(ExcType::StatisticsError)),
+        Value::Builtin(Builtins::Type(Type::StatisticsError)),
         vm,
     );
     module
@@ -132,7 +133,11 @@ fn fmean(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
     let FmeanArgs { data, weights } = FmeanArgs::from_args(args, vm)?;
     if matches!(weights, Value::None) {
         // CPython divides `fsum(data)` by `len(data)` when there is one, and otherwise counts the items.
-        let (data, n) = if let Some(n) = data.py_len(vm) {
+        let mut pending = DropGuard::new(data, vm);
+        let (data, vm) = pending.as_parts_mut();
+        let len = data.py_len(vm)?;
+        let (data, vm) = pending.into_parts();
+        let (data, n) = if let Some(n) = len {
             (data, n)
         } else {
             let items: Vec<Value> = collect_owned_iterable(data, vm)?;
@@ -166,7 +171,7 @@ struct FmeanArgs {
 fn weighted_fmean(data: Value, weights: Value, vm: &mut VM<'_>) -> RunResult<Value> {
     let mut data_guard = DropGuard::new(data, vm);
     let (_, vm) = data_guard.as_parts_mut();
-    let weights = if matches!(weights.py_type(vm), Type::List | Type::Tuple) {
+    let weights = if matches!(weights.py_type(vm).native(), Some(Type::List | Type::Tuple)) {
         weights
     } else {
         let weights: Vec<Value> = collect_owned_iterable(weights, vm)?;
@@ -177,7 +182,7 @@ fn weighted_fmean(data: Value, weights: Value, vm: &mut VM<'_>) -> RunResult<Val
     let weights_for_sum = weights.clone_with_heap(vm.heap);
     let num = math::sumprod(vm, ArgValues::Two(data, weights_for_sum)).map_err(|err| match err {
         // CPython turns any `ValueError` from `sumprod` into this message, not only the length check.
-        RunError::Exc(raise) if raise.exc.exc_type().is_subclass_of(ExcType::ValueError) => {
+        RunError::Exc(raise) if Type::from(raise.exc.exc_type()).is_subclass_of(Type::ValueError) => {
             ExcType::statistics_error("data and weights must be the same length")
         }
         err => err,
@@ -605,7 +610,7 @@ data_args!(MultimodeArgs, "multimode");
 
 /// Allocates `items` as a new `list`.
 fn list_value(items: Vec<Value>, vm: &mut VM<'_>) -> Value {
-    Value::Ref(vm.heap.allocate(HeapData::List(List::new(items))))
+    Value::allocate(List::new(items), vm.heap)
 }
 
 /// An empty buffer with room for exactly `count` values, after checking that it fits the memory budget.

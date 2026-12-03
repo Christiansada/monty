@@ -19,21 +19,25 @@ use crate::{
     exception_private::{ExcType, ExcTypeExt, RunError, RunResult, SimpleException},
     expressions::CmpOperator,
     hash::{HashValue, hash_f64, hash_named, hash_one},
-    heap::{ContainsHeap, DropGuard, DropWithContext, Heap, HeapData, HeapId, HeapReadOutput},
+    heap::{
+        ContainsHeap, DropGuard, DropWithContext, Heap, HeapData, HeapId, HeapObjectRead, HeapPayload, HeapReadOutput,
+        HeapReader,
+    },
     identity::Identity,
     intern::{BytesId, FunctionId, Interns, LongIntId, StaticStrings, StringId},
     modules::ModuleFunctions,
+    py_attrs::{self, NativeMethod},
     py_value::PyValue,
     types::{
-        BytesIterator, CmpOrder, Complex, LazyHeapSet, Property, PyTrait, Type,
+        Bytes, BytesIterator, CmpOrder, Complex, HeapStr, LazyHeapSet, LongInt, Property, PyTrait, Type, TypeRef,
         bytes::PyBytes,
-        decimal, host_class_type,
-        instance::{class_defines, instance_getattr, instance_str, instance_user_eq},
+        decimal,
+        instance::{class_defines, instance_getattr, instance_str, instance_user_eq, subclass_overrides},
         long_int::{
             PyInt, bigint_cmp_f64, bigint_cmp_i64, bigint_divmod_tuple, bigint_eq_f64, bigint_eq_i64, i64_cmp_f64,
         },
         namedtuple::cmp_item_seqs,
-        str::{InlineStr, PyStr, allocate_string},
+        str::{InlineStr, PyStr},
         tuple::allocate_tuple,
     },
 };
@@ -85,6 +89,9 @@ pub(crate) enum Value {
     /// Module functions require importing a module to access (e.g., `asyncio.gather`).
     #[serde(rename = "M")]
     ModuleFunction(ModuleFunctions),
+    /// A method descriptor read from a native class.
+    #[serde(rename = "W")]
+    NativeMethod(NativeMethod),
     /// A function defined in the module (not a closure, doesn't capture any variables)
     #[serde(rename = "D")]
     DefFunction(FunctionId),
@@ -139,7 +146,7 @@ impl<'h> ValueRead<'h, '_> {
             Self::Heap { value, steps } => {
                 vm.heap.tracker.check_memory_time_every(*steps)?;
                 *steps += 1;
-                value.py_next(vm)
+                value.next_sync(vm)
             }
         }
     }
@@ -247,30 +254,31 @@ impl<'h> PyTrait<'h> for Value {
         Self::py_type_name(self, vm)
     }
 
-    fn py_type(&self, vm: &VM<'_>) -> Type {
+    fn py_type(&self, vm: &VM<'_>) -> TypeRef {
         match self {
             Self::Undefined => panic!("Cannot get type of undefined value"),
-            Self::Ellipsis => Type::Ellipsis,
-            Self::NotImplemented => Type::NotImplementedType,
-            Self::None => Type::NoneType,
-            Self::Bool(_) => Type::Bool,
-            Self::Int(_) | Self::InternLongInt(_) => Type::Int,
-            Self::Float(_) => Type::Float,
-            Self::InternString(_) => Type::Str,
-            Self::InlineString(_) => Type::Str,
-            Self::InternBytes(_) => Type::Bytes,
-            Self::Builtin(c) => c.py_type(),
-            Self::ModuleFunction(_) => Type::BuiltinFunction,
-            Self::DefFunction(_) => Type::Function,
-            Self::Marker(m) => m.py_type(),
-            Self::Property(_) => Type::Property,
+            Self::Ellipsis => Type::Ellipsis.into(),
+            Self::NotImplemented => Type::NotImplementedType.into(),
+            Self::None => Type::NoneType.into(),
+            Self::Bool(_) => Type::Bool.into(),
+            Self::Int(_) | Self::InternLongInt(_) => Type::Int.into(),
+            Self::Float(_) => Type::Float.into(),
+            Self::InternString(_) => Type::Str.into(),
+            Self::InlineString(_) => Type::Str.into(),
+            Self::InternBytes(_) => Type::Bytes.into(),
+            Self::Builtin(c) => c.py_type().into(),
+            Self::NativeMethod(_) => Type::MethodDescriptor.into(),
+            Self::ModuleFunction(_) => Type::BuiltinFunction.into(),
+            Self::DefFunction(_) => Type::Function.into(),
+            Self::Marker(m) => m.py_type().into(),
+            Self::Property(_) => Type::Property.into(),
             Self::Ref(id) => PyValue::from_heap(*id, vm.heap).py_type(vm),
             #[cfg(feature = "memory-model-checks")]
             Self::Dereferenced => panic!("Cannot access Dereferenced object"),
         }
     }
 
-    fn py_len(&self, vm: &VM<'_>) -> Option<usize> {
+    fn py_len(&self, vm: &VM<'_>) -> RunResult<Option<usize>> {
         self.py_value(vm).py_len(vm)
     }
 
@@ -300,6 +308,10 @@ impl<'h> PyTrait<'h> for Value {
             }),
             Self::Builtin(b) => Ok(match other {
                 Self::Builtin(o) => Some(b == o),
+                _ => None,
+            }),
+            Self::NativeMethod(m) => Ok(match other {
+                Self::NativeMethod(o) => Some(m == o),
                 _ => None,
             }),
             Self::ModuleFunction(mf) => Ok(match other {
@@ -341,47 +353,26 @@ impl<'h> PyTrait<'h> for Value {
             // Int/float ordering is exact (no rounding of either operand).
             (Self::Int(s), Self::Float(o)) => Ok(CmpOrder::from_numeric(i64_cmp_f64(*s, *o))),
             (Self::Float(s), Self::Int(o)) => Ok(CmpOrder::from_numeric(i64_cmp_f64(*o, *s).map(Ordering::reverse))),
-            (Self::Int(a), Self::InternLongInt(b)) => Ok(CmpOrder::Ordered(
-                bigint_cmp_i64(interns.get_long_int(*b), *a).reverse(),
-            )),
-            (Self::InternLongInt(a), Self::Int(b)) => {
-                Ok(CmpOrder::Ordered(bigint_cmp_i64(interns.get_long_int(*a), *b)))
+            (Self::Int(a), rhs) if let Some(b) = rhs.as_long_int(vm) => {
+                Ok(CmpOrder::Ordered(bigint_cmp_i64(b, *a).reverse()))
             }
-            (Self::Float(a), Self::InternLongInt(b)) => Ok(CmpOrder::from_numeric(
-                bigint_cmp_f64(interns.get_long_int(*b), *a).map(Ordering::reverse),
-            )),
-            (Self::InternLongInt(a), Self::Float(b)) => {
-                Ok(CmpOrder::from_numeric(bigint_cmp_f64(interns.get_long_int(*a), *b)))
+            (lhs, Self::Int(b)) if let Some(a) = lhs.as_long_int(vm) => Ok(CmpOrder::Ordered(bigint_cmp_i64(a, *b))),
+            (Self::Float(a), rhs) if let Some(b) = rhs.as_long_int(vm) => {
+                Ok(CmpOrder::from_numeric(bigint_cmp_f64(b, *a).map(Ordering::reverse)))
             }
-            (Self::InternLongInt(a), Self::InternLongInt(b)) => Ok(CmpOrder::Ordered(
-                interns.get_long_int(*a).cmp(interns.get_long_int(*b)),
-            )),
+            (lhs, Self::Float(b)) if let Some(a) = lhs.as_long_int(vm) => {
+                Ok(CmpOrder::from_numeric(bigint_cmp_f64(a, *b)))
+            }
+            (Self::InternLongInt(a), rhs) if let Some(b) = rhs.as_long_int(vm) => {
+                Ok(CmpOrder::Ordered(interns.get_long_int(*a).cmp(b)))
+            }
+            (lhs, Self::InternLongInt(b)) if let Some(a) = lhs.as_long_int(vm) => {
+                Ok(CmpOrder::Ordered(a.cmp(interns.get_long_int(*b))))
+            }
             // Bool promotion: convert to Int and re-dispatch. Recursion is bounded
             // to at most 2 levels (Bool→Int, then Int matches directly above).
             (Self::Bool(s), _) => Self::Int(i64::from(*s)).py_cmp(other, vm),
             (_, Self::Bool(s)) => self.py_cmp(&Self::Int(i64::from(*s)), vm),
-            // Int vs LongInt comparison
-            (Self::Int(a), Self::Ref(id)) if let HeapData::LongInt(li) = vm.heap.get(*id) => {
-                Ok(CmpOrder::Ordered(bigint_cmp_i64(li.inner(), *a).reverse()))
-            }
-            (Self::InternLongInt(a), Self::Ref(id)) if let HeapData::LongInt(li) = vm.heap.get(*id) => {
-                Ok(CmpOrder::Ordered(interns.get_long_int(*a).cmp(li.inner())))
-            }
-            // LongInt vs Int comparison
-            (Self::Ref(id), Self::Int(b)) if let HeapData::LongInt(li) = vm.heap.get(*id) => {
-                Ok(CmpOrder::Ordered(bigint_cmp_i64(li.inner(), *b)))
-            }
-            (Self::Ref(id), Self::InternLongInt(b)) if let HeapData::LongInt(li) = vm.heap.get(*id) => {
-                Ok(CmpOrder::Ordered(li.inner().cmp(interns.get_long_int(*b))))
-            }
-            // Float vs LongInt comparison (exact, no precision loss)
-            (Self::Float(s), Self::Ref(id)) if let HeapData::LongInt(li) = vm.heap.get(*id) => Ok(
-                CmpOrder::from_numeric(bigint_cmp_f64(li.inner(), *s).map(Ordering::reverse)),
-            ),
-            // LongInt vs Float comparison (exact, no precision loss)
-            (Self::Ref(id), Self::Float(o)) if let HeapData::LongInt(li) = vm.heap.get(*id) => {
-                Ok(CmpOrder::from_numeric(li.partial_cmp_f64(*o)))
-            }
             // Ref vs Ref comparison: same-kind heap values, then a `Decimal` operand
             (Self::Ref(id1), Self::Ref(id2)) => {
                 let order = cmp_heap_pair(*id1, *id2, vm)?;
@@ -448,7 +439,7 @@ impl<'h> PyTrait<'h> for Value {
     /// values whose repr is cheap to produce:
     /// - singletons (`None`/`True`/`False`/`Ellipsis`) resolve to a pre-interned
     ///   `StringId`, so `repr`/`str`/`print`/f-strings allocate nothing at all;
-    /// - `int` formats via `itoa` straight into a right-sized `allocate_string`,
+    /// - `int` formats via `itoa` straight into a right-sized `Value::from_str`,
     ///   skipping the grow-then-shrink intermediate `String`.
     ///
     /// Every other variant takes the generic `py_repr_fmt` buffered path. `str`
@@ -465,12 +456,12 @@ impl<'h> PyTrait<'h> for Value {
             Self::NotImplemented => Ok(Self::InternString(
                 vm.interns.intern_static(StaticStrings::NotImplementedRepr),
             )),
-            Self::Int(i) => Ok(allocate_string(itoa::Buffer::new().format(*i), vm.heap)),
+            Self::Int(i) => Ok(Self::from_str(itoa::Buffer::new().format(*i), vm.heap)),
             _ => {
                 let mut s = String::new();
                 let mut heap_ids = LazyHeapSet::default();
                 self.py_repr_fmt(&mut s, vm, &mut heap_ids)?;
-                Ok(allocate_string(s, vm.heap))
+                Ok(Self::from_str(s, vm.heap))
             }
         }
     }
@@ -497,9 +488,9 @@ impl<'h> PyTrait<'h> for Value {
         // sequence in-place concatenation. A user operand can therefore replace
         // the assigned value even if it is iterable; aliases keep the original container.
         // Only an absent or declined `__radd__` permits native extension; errors propagate.
-        let sequence = matches!(self.py_type_heap(vm.heap), Type::List | Type::Deque);
+        let sequence = matches!(self.py_type_heap(vm.heap).native(), Some(Type::List | Type::Deque));
         if sequence
-            && matches!(other.py_type_heap(vm.heap), Type::Instance(_))
+            && other.is_instance(vm.heap)
             && let Some(result) = other.py_radd_impl(self, vm)?
         {
             let old = mem::replace(self, result);
@@ -521,9 +512,9 @@ impl<'h> PyTrait<'h> for Value {
         // sequence in-place repetition. A user operand can therefore replace
         // the assigned value even if it implements `__index__`; aliases keep the original container.
         // Only an absent or declined `__rmul__` permits native repetition; errors propagate.
-        let sequence = matches!(self.py_type_heap(vm.heap), Type::List | Type::Deque);
+        let sequence = matches!(self.py_type_heap(vm.heap).native(), Some(Type::List | Type::Deque));
         if sequence
-            && matches!(other.py_type_heap(vm.heap), Type::Instance(_))
+            && other.is_instance(vm.heap)
             && let Some(result) = other.py_rmul_impl(self, vm)?
         {
             let old = mem::replace(self, result);
@@ -533,7 +524,7 @@ impl<'h> PyTrait<'h> for Value {
 
         if let Self::Ref(id) = self {
             let handled = PyValue::from_heap(*id, vm.heap).py_imul_impl(other, vm)?;
-            if !handled && sequence && matches!(other.py_type_heap(vm.heap), Type::Instance(_)) {
+            if !handled && sequence && other.is_instance(vm.heap) {
                 // `__rmul__` already declined; binary dispatch would call it a second time.
                 return Err(ExcType::type_error_sequence_repeat(other.py_type_name(vm)));
             }
@@ -789,6 +780,10 @@ impl<'h> PyTrait<'h> for Value {
         }
     }
 
+    fn py_delitem(&self, key: Self, vm: &mut VM<'_>) -> RunResult<()> {
+        self.py_value(vm).py_delitem(key, vm)
+    }
+
     fn py_is_iterator(&self, vm: &VM<'_>) -> bool {
         // No immediate value is an iterator; interned `str`/`bytes` are iterable
         // but, as in CPython, are not their own iterators.
@@ -821,7 +816,7 @@ impl<'h> PyTrait<'h> for Value {
         }
     }
 
-    fn py_next(&mut self, vm: &mut VM<'_>) -> RunResult<Option<Self>> {
+    fn py_next(&mut self, vm: &mut VM<'_>) -> RunResult<Option<CallResult>> {
         if let Self::Ref(id) = self {
             PyValue::from_heap(*id, vm.heap).py_next(vm)
         } else {
@@ -901,6 +896,11 @@ impl<C: ContainsHeap> DropWithContext<C> for Value {
 }
 
 impl Value {
+    /// Allocates a heap payload and transfers its initial reference to the returned value.
+    pub(crate) fn allocate<T: HeapPayload>(payload: T, heap: &Heap) -> Self {
+        Self::Ref(heap.allocate(payload.into_heap_data()))
+    }
+
     /// Opens a Python-type view without copying heap payloads or borrowing this owner.
     /// Drop the view before releasing the owning `Value`, so its heap readers are gone at cleanup.
     pub(crate) fn py_value<'h>(&self, vm: &VM<'h>) -> PyValue<'h> {
@@ -918,6 +918,7 @@ impl Value {
             Self::Bool(value) => PyValue::Bool(*value),
             Self::Float(value) => PyValue::Float(*value),
             Self::Builtin(value) => PyValue::Builtin(*value),
+            Self::NativeMethod(method) => PyValue::NativeMethod(*method),
             Self::ModuleFunction(value) => PyValue::ModuleFunction(*value),
             Self::DefFunction(id) => PyValue::DefFunction(*id),
             Self::Marker(value) => PyValue::Marker(*value),
@@ -935,6 +936,28 @@ impl Value {
         Some(text.as_str())
     }
 
+    /// The class `type(self)` returns: [`py_type`](PyTrait::py_type), except
+    /// that a factory-made named tuple, which dispatches as the native
+    /// `namedtuple` type, belongs to its class object.
+    #[must_use]
+    pub(crate) fn py_class(&self, vm: &VM<'_>) -> TypeRef {
+        match self {
+            Self::Ref(id)
+                if let HeapData::NamedTuple(nt) = vm.heap.get(*id)
+                    && let Some(class_id) = nt.class_id() =>
+            {
+                TypeRef::Class(class_id)
+            }
+            _ => self.py_type(vm),
+        }
+    }
+
+    /// Whether this is an instance of a user-defined class (`HeapData::Instance`).
+    #[must_use]
+    pub(crate) fn is_instance(&self, heap: &Heap) -> bool {
+        matches!(self, Self::Ref(id) if matches!(heap.get(*id), HeapData::Instance(_)))
+    }
+
     /// Returns the Python `Type` for this value using only `&Heap` (no full VM borrow).
     ///
     /// Wraps [`py_type_shallow`](Self::py_type_shallow) for immediate values and
@@ -943,10 +966,10 @@ impl Value {
     /// errors) but don't have a `&VM` handy — notably the macro-generated
     /// `from_args` bodies, which are passed `heap` + `interns` rather than a VM.
     #[must_use]
-    pub(crate) fn py_type_heap(&self, heap: &Heap) -> Type {
+    pub(crate) fn py_type_heap(&self, heap: &Heap) -> TypeRef {
         match self {
             Self::Ref(id) => heap.get(*id).py_type(),
-            _ => self.py_type_shallow(),
+            _ => self.py_type_shallow().into(),
         }
     }
 
@@ -971,16 +994,15 @@ impl Value {
             .unwrap_or_else(|| self.py_type_heap(heap).name(heap, interns))
     }
 
-    /// Class name to use in error messages when [`Type`] does not carry it:
-    /// a named tuple, a host class instance, or a `random.Random`.
+    /// Class name to use in error messages when the [`TypeRef`] does not carry
+    /// it: a named tuple or a `random.Random`.
     ///
-    /// Named tuples and host classes keep their class name in the heap entry
-    /// (unlike `Type::Instance`, whose payload is the refcounted class
-    /// object), so messages name the class (`'P'`, `'Point'`) rather than
-    /// the generic `'namedtuple'` / `'HostClass'`, matching CPython. That
-    /// includes structseqs, whose stored name is already the qualified
-    /// `sys.version_info`. `Random` is the reverse case: its `Type` name is
-    /// the qualified `random.Random`, but messages use the bare class name.
+    /// Named tuples report the native `namedtuple` type but keep their class
+    /// name in the heap entry, so messages name the class (`'P'`) rather than
+    /// the generic `'namedtuple'`, matching CPython. That includes structseqs,
+    /// whose stored name is already the qualified `sys.version_info`. `Random`
+    /// is the reverse case: its `Type` name is the qualified `random.Random`,
+    /// but messages use the bare class name.
     #[must_use]
     fn dynamic_class_name<'i>(&self, heap: &Heap, interns: &'i Interns) -> Option<Cow<'i, str>> {
         let Self::Ref(heap_id) = self else {
@@ -988,13 +1010,12 @@ impl Value {
         };
         let name = match heap.get(*heap_id) {
             HeapData::NamedTuple(nt) => nt.name_either(),
-            HeapData::HostClass(hc) => host_class_type(heap, hc.class_id()).name_either(),
             // A Python class in CPython, so messages carry the bare name and
             // only `repr(type(x))` the module-qualified one.
             HeapData::Random(_) => return Some(Cow::Borrowed("Random")),
             _ => return None,
         };
-        Some(name.to_cow(interns))
+        Some(name.to_cow(heap, interns))
     }
 
     /// Returns the Python `Type` for immediate (non-heap) values without VM access.
@@ -1015,6 +1036,7 @@ impl Value {
             Self::InlineString(_) => Type::Str,
             Self::InternBytes(_) => Type::Bytes,
             Self::Builtin(_) => Type::BuiltinFunction,
+            Self::NativeMethod(_) => Type::MethodDescriptor,
             Self::ModuleFunction(_) | Self::DefFunction(_) => Type::Function,
             Self::Marker(m) => m.py_type(),
             Self::Property(_) => Type::Property,
@@ -1089,8 +1111,27 @@ impl Value {
     /// Direct Python `==`, preserving any arbitrary value returned by `__eq__`.
     ///
     /// Tries the left operand, then reflected equality when it returns
-    /// `NotImplemented`; identity is only the final fallback after both decline.
+    /// `NotImplemented`, or the right operand first when its class is a strict
+    /// subclass of the left's; identity is the final fallback after both decline.
     pub(crate) fn py_rich_eq(&self, other: &Self, vm: &mut VM<'_>) -> RunResult<Self> {
+        if let (Self::Int(a), Self::Int(b)) = (self, other) {
+            return Ok(Self::Bool(a == b));
+        }
+        if let (Self::Bool(a), Self::Bool(b)) = (self, other) {
+            return Ok(Self::Bool(a == b));
+        }
+        if subclass_overrides(self, other, None, vm) {
+            let rhs_result = other.py_rich_eq_impl(self, vm)?;
+            if !rhs_result.is_not_implemented() {
+                return Ok(rhs_result);
+            }
+            let lhs_result = self.py_rich_eq_impl(other, vm)?;
+            return Ok(if lhs_result.is_not_implemented() {
+                Self::Bool(self.is(other))
+            } else {
+                lhs_result
+            });
+        }
         let lhs_result = self.py_rich_eq_impl(other, vm)?;
         if !lhs_result.is_not_implemented() {
             return Ok(lhs_result);
@@ -1129,11 +1170,6 @@ impl Value {
         <Self as PyTrait<'_>>::py_iter(self, vm)
     }
 
-    /// Advances this value synchronously for native iterator consumers.
-    pub(crate) fn py_next(&mut self, vm: &mut VM<'_>) -> RunResult<Option<Self>> {
-        <Self as PyTrait<'_>>::py_next(self, vm)
-    }
-
     /// Converts an owned value into its Python iterator and releases the original reference.
     ///
     /// This is the ownership-preserving entry point for Rust consumers of the
@@ -1155,11 +1191,18 @@ impl Value {
         }
     }
 
+    /// Borrows the referenced payload for the lifetime of the heap borrow.
+    pub(crate) fn get_as<'a, T: HeapPayload>(&self, heap: &'a Heap) -> Option<&'a T> {
+        T::from_heap_data(heap.get(self.ref_id()?))
+    }
+
+    /// Opens a typed reader when this value references a heap object of type `T`.
+    pub(crate) fn read_as<'h, T: HeapPayload>(&self, heap: &HeapReader<'h>) -> Option<HeapObjectRead<'h, T>> {
+        heap.read_as::<T>(self.ref_id()?)
+    }
+
     /// Reads the heap entry this value references, or `None` if it is not a
     /// heap reference.
-    ///
-    /// Used by per-type [`PyTrait::py_eq_impl`] impls to resolve the other operand
-    /// to a heap object of their own type, returning `NotImplemented` otherwise.
     pub(crate) fn read_heap<'a>(&self, vm: &VM<'a>) -> Option<HeapReadOutput<'a>> {
         match self {
             Self::Ref(id) => Some(vm.heap.read(*id)),
@@ -1201,11 +1244,16 @@ impl Value {
             Self::NotImplemented => Ok(Some(hash_named("singleton", "NotImplemented"))),
             Self::None => Ok(Some(hash_named("singleton", "None"))),
             Self::Builtin(Builtins::Function(function)) => Ok(Some(hash_named("builtin", (*function).into()))),
-            Self::Builtin(Builtins::ExcType(exc_type)) => Ok(Some(hash_named("type", (*exc_type).into()))),
-            Self::Builtin(Builtins::Type(ty)) => {
-                Ok(Some(hash_named("type", &Type::from(*ty).name(vm.heap, vm.interns))))
-            }
+            // `type` was a builtin function before it joined the type table;
+            // keeping that hash keeps stored dicts keyed by `type` valid.
+            Self::Builtin(Builtins::Type(Type::Type)) => Ok(Some(hash_named("builtin", "type"))),
+            Self::Builtin(Builtins::Type(ty)) => Ok(Some(hash_named("type", ty.name()))),
             // the `Debug` form carries the module too, so `time.sleep` and `asyncio.sleep` differ
+            Self::NativeMethod(method) => Ok(Some(hash_one((
+                "method_descriptor",
+                method.owner.legacy_index(),
+                method.name.raw(),
+            )))),
             Self::ModuleFunction(function) => Ok(Some(hash_named("module_function", &format!("{function:?}")))),
             // Hash functions based on function ID
             Self::DefFunction(f_id) => Ok(Some(hash_one(f_id))),
@@ -1255,11 +1303,40 @@ impl Value {
     /// Gets an attribute from this value.
     ///
     /// Dispatches to `py_getattr` on the underlying types where appropriate.
-    /// Accepts `EitherStr` to support both interned and heap-allocated attribute names.
+    /// Accepts `PyStr` to borrow interned or heap-allocated names without copying text.
     ///
     /// Returns `AttributeError` for other types or unknown attributes.
-    pub fn py_getattr(&self, attr: &EitherStr, vm: &mut VM<'_>) -> RunResult<CallResult> {
+    pub fn py_getattr<'h>(&self, attr: &PyStr<'h>, vm: &mut VM<'h>) -> RunResult<CallResult> {
         match self {
+            Self::Int(i) => match attr.static_string(vm) {
+                Some(StaticStrings::Real | StaticStrings::Numerator) => {
+                    return Ok(CallResult::Value(Self::Int(*i)));
+                }
+                Some(StaticStrings::Imag) => return Ok(CallResult::Value(Self::Int(0))),
+                Some(StaticStrings::Denominator) => return Ok(CallResult::Value(Self::Int(1))),
+                _ => {}
+            },
+            Self::InternLongInt(id) => match attr.static_string(vm) {
+                Some(StaticStrings::Real | StaticStrings::Numerator) => {
+                    return Ok(CallResult::Value(Self::InternLongInt(*id)));
+                }
+                Some(StaticStrings::Imag) => return Ok(CallResult::Value(Self::Int(0))),
+                Some(StaticStrings::Denominator) => return Ok(CallResult::Value(Self::Int(1))),
+                _ => {}
+            },
+            Self::Bool(b) => match attr.static_string(vm) {
+                Some(StaticStrings::Real | StaticStrings::Numerator) => {
+                    return Ok(CallResult::Value(Self::Int(i64::from(*b))));
+                }
+                Some(StaticStrings::Imag) => return Ok(CallResult::Value(Self::Int(0))),
+                Some(StaticStrings::Denominator) => return Ok(CallResult::Value(Self::Int(1))),
+                _ => {}
+            },
+            Self::Float(f) => match attr.static_string(vm) {
+                Some(StaticStrings::Real) => return Ok(CallResult::Value(Self::Float(*f))),
+                Some(StaticStrings::Imag) => return Ok(CallResult::Value(Self::Float(0.0))),
+                _ => {}
+            },
             // Instances resolve attributes (instance dict → class methods/vars,
             // binding methods) in a dedicated path that has the heap id needed to
             // build bound methods.
@@ -1274,7 +1351,7 @@ impl Value {
                 if let HeapData::Module(module) = vm.heap.get(*heap_id) {
                     return Err(ExcType::attribute_error_module(
                         module.error_name(vm).ok(),
-                        attr.as_str(vm.interns),
+                        attr.as_str(vm),
                     ));
                 }
             }
@@ -1282,31 +1359,59 @@ impl Value {
             // `__name__`, class constants and the members handed out as values
             // all live with the type, including the `AttributeError`.
             Self::Builtin(Builtins::Type(t)) => {
-                return match Type::from(*t).class_getattr(attr, vm) {
-                    Some(value) => Ok(CallResult::Value(value)),
-                    None => Err(Type::from(*t).attribute_error(attr, vm)),
-                };
+                return t
+                    .class_getattr(attr, vm)
+                    .map(CallResult::Value)
+                    .ok_or_else(|| t.attribute_error(attr, vm));
             }
-            // A plain `def` has its PEP 649 attributes and nothing else.
+            Self::NativeMethod(method) => {
+                if let Some(value) = method.attr(attr.as_str(vm), vm) {
+                    return Ok(CallResult::Value(value));
+                }
+            }
+            // A plain `def` has its PEP 649 and defaults attributes and nothing else.
             Self::DefFunction(func_id) => {
-                if let Some(result) = annotations::function_getattr(*func_id, None, attr.as_str(vm.interns), vm) {
+                if let Some(result) = annotations::function_getattr(*func_id, None, &[], attr, vm) {
                     return result;
                 }
             }
             _ => {}
         }
+        if let TypeRef::Native(ty) = self.py_type(vm)
+            && let Some(method) = py_attrs::read_member(ty, attr, Some(self), vm)
+        {
+            return Ok(CallResult::Value(method));
+        }
         let type_name = self.py_type_name(vm);
-        Err(ExcType::attribute_error(type_name, attr.as_str(vm.interns)))
+        Err(ExcType::attribute_error(type_name, attr.as_str(vm)))
     }
 
     /// Sets an attribute, consuming `value` on both success and error.
-    pub fn py_set_attr(&self, name: &EitherStr, value: Self, vm: &mut VM<'_>) -> RunResult<()> {
+    pub fn py_set_attr<'h>(&self, name: &PyStr<'h>, value: Self, vm: &mut VM<'h>) -> RunResult<()> {
         if let Self::Ref(heap_id) = self {
             PyValue::from_heap(*heap_id, vm.heap).py_set_attr(name, value, vm)
         } else {
             value.drop_with(vm);
-            let type_name = self.py_type_name(vm);
-            Err(ExcType::attribute_error_no_setattr(&type_name, name.as_str(vm.interns)))
+            let is_readonly = match self {
+                Self::Int(_) | Self::InternLongInt(_) | Self::Bool(_) => matches!(
+                    name.static_string(vm),
+                    Some(
+                        StaticStrings::Real
+                            | StaticStrings::Imag
+                            | StaticStrings::Numerator
+                            | StaticStrings::Denominator
+                    )
+                ),
+                Self::Float(_) => matches!(name.static_string(vm), Some(StaticStrings::Real | StaticStrings::Imag)),
+                _ => false,
+            };
+            if is_readonly {
+                let owner_type = if matches!(self, Self::Float(_)) { "float" } else { "int" };
+                Err(ExcType::attribute_error_not_writable(name.as_str(vm), owner_type))
+            } else {
+                let type_name = self.py_type_name(vm);
+                Err(ExcType::attribute_error_no_setattr(&type_name, name.as_str(vm)))
+            }
         }
     }
 
@@ -1429,31 +1534,15 @@ impl Value {
     /// The value is already validated as an int by [`PyTrait::py_index_impl`],
     /// so the non-int arms are unreachable.
     fn narrow_index_to_i64(index: Self, vm: &mut VM<'_>, on_overflow: impl FnOnce() -> RunError) -> RunResult<i64> {
-        let converted = match &index {
+        defer_drop!(index, vm);
+        match index {
             Self::Int(i) => Ok(*i),
             Self::Bool(b) => Ok(i64::from(*b)),
-            Self::InternLongInt(id) => vm.interns.get_long_int(*id).to_i64().ok_or_else(on_overflow),
-            Self::Ref(id) => match vm.heap.get(*id) {
-                HeapData::LongInt(li) => li.to_i64().ok_or_else(on_overflow),
-                _ => unreachable!("py_index_impl validated the result is an int"),
-            },
-            _ => unreachable!("py_index_impl validated the result is an int"),
-        };
-        index.drop_with(vm);
-        converted
-    }
-
-    /// True when this is a `LongInt`-valued int (interned or heap-allocated)
-    /// that is negative — lets fixed-width consumers pick the right overflow
-    /// direction/message (`round`'s i64 clamp, `os`'s fd converter). False for
-    /// every other value, `Int`/`Bool` included: pair it with
-    /// [`is_long_int`](crate::args::is_long_int) rather than using it alone to
-    /// classify an int.
-    pub(crate) fn long_int_is_negative(&self, vm: &VM<'_>) -> bool {
-        match self {
-            Self::InternLongInt(id) => vm.interns.get_long_int(*id).sign() == Sign::Minus,
-            Self::Ref(id) => matches!(vm.heap.get(*id), HeapData::LongInt(li) if li.is_negative()),
-            _ => false,
+            _ => index
+                .as_long_int(vm)
+                .expect("py_index_impl validated the result is an int")
+                .to_i64()
+                .ok_or_else(on_overflow),
         }
     }
 
@@ -1467,14 +1556,7 @@ impl Value {
     /// must reject out-of-range ints — [`Self::as_int`] and [`Self::as_index`]
     /// raise there instead.
     pub(crate) fn long_int_to_i64_saturating(&self, vm: &VM<'_>) -> Option<i64> {
-        match self {
-            Self::InternLongInt(id) => Some(saturating_i64(vm.interns.get_long_int(*id))),
-            Self::Ref(id) => match vm.heap.get(*id) {
-                HeapData::LongInt(li) => Some(saturating_i64(li.inner())),
-                _ => None,
-            },
-            _ => None,
-        }
+        self.as_long_int(vm).map(saturating_i64)
     }
 
     /// Borrows the arbitrary-precision value of a `LongInt`-valued int (interned
@@ -1483,11 +1565,7 @@ impl Value {
     pub(crate) fn as_long_int<'a>(&self, vm: &'a VM<'_>) -> Option<&'a BigInt> {
         match self {
             Self::InternLongInt(id) => Some(vm.interns.get_long_int(*id)),
-            Self::Ref(id) => match vm.heap.get(*id) {
-                HeapData::LongInt(li) => Some(li.inner()),
-                _ => None,
-            },
-            _ => None,
+            _ => self.get_as::<LongInt>(vm.heap).map(LongInt::inner),
         }
     }
 
@@ -1513,6 +1591,7 @@ impl Value {
             vm,
             |vm| self.py_add_impl(other, vm),
             |vm| other.py_radd_impl(self, vm),
+            "__radd__",
         )
     }
 
@@ -1523,6 +1602,7 @@ impl Value {
             vm,
             |vm| self.py_sub_impl(other, vm),
             |vm| other.py_rsub_impl(self, vm),
+            "__rsub__",
             "-",
         )
     }
@@ -1533,7 +1613,7 @@ impl Value {
     /// Absent or declined methods allow fallback; exceptions propagate immediately.
     pub(crate) fn py_mul(&self, other: &Self, vm: &mut VM<'_>) -> RunResult<Self> {
         if matches!(other, Self::Ref(_))
-            && matches!(other.py_type_heap(vm.heap), Type::Instance(_))
+            && other.is_instance(vm.heap)
             && self.py_type_heap(vm.heap).has_sequence_repeat()
         {
             // Numeric reflected multiplication precedes the sequence's `__index__` conversion.
@@ -1550,6 +1630,7 @@ impl Value {
             vm,
             |vm| self.py_mul_impl(other, vm),
             |vm| other.py_rmul_impl(self, vm),
+            "__rmul__",
             "*",
         )
     }
@@ -1561,6 +1642,7 @@ impl Value {
             vm,
             |vm| self.py_matmul_impl(other, vm),
             |vm| other.py_rmatmul_impl(self, vm),
+            "__rmatmul__",
             "@",
         )
     }
@@ -1572,6 +1654,7 @@ impl Value {
             vm,
             |vm| self.py_truediv_impl(other, vm),
             |vm| other.py_rtruediv_impl(self, vm),
+            "__rtruediv__",
             "/",
         )
     }
@@ -1583,6 +1666,7 @@ impl Value {
             vm,
             |vm| self.py_floordiv_impl(other, vm),
             |vm| other.py_rfloordiv_impl(self, vm),
+            "__rfloordiv__",
             "//",
         )
     }
@@ -1594,6 +1678,7 @@ impl Value {
             vm,
             |vm| self.py_mod_impl(other, vm),
             |vm| other.py_rmod_impl(self, vm),
+            "__rmod__",
             "%",
         )
     }
@@ -1608,6 +1693,7 @@ impl Value {
             vm,
             |vm| self.py_divmod_impl(other, vm),
             |vm| other.py_rdivmod_impl(self, vm),
+            "__rdivmod__",
             "divmod()",
         )
     }
@@ -1620,6 +1706,7 @@ impl Value {
             vm,
             |vm| self.py_pow_impl(other, modulus, vm),
             |vm| other.py_rpow_impl(self, modulus, vm),
+            "__rpow__",
         )?;
         if let Some(result) = result {
             Ok(result)
@@ -1629,9 +1716,12 @@ impl Value {
             if matches!(modulus, Self::Float(_)) {
                 Err(ExcType::type_error_pow_modulo())
             } else if modulus.py_type(vm) == Type::Complex
-                && [self, other]
-                    .iter()
-                    .all(|value| matches!(value.py_type(vm), Type::Int | Type::Bool | Type::Float | Type::Complex))
+                && [self, other].iter().all(|value| {
+                    matches!(
+                        value.py_type(vm).native(),
+                        Some(Type::Int | Type::Bool | Type::Float | Type::Complex)
+                    )
+                })
             {
                 Err(ExcType::value_error_complex_modulo())
             } else {
@@ -1658,6 +1748,7 @@ impl Value {
             vm,
             |vm| self.py_and_impl(other, vm),
             |vm| other.py_rand_impl(self, vm),
+            "__rand__",
             "&",
         )
     }
@@ -1669,6 +1760,7 @@ impl Value {
             vm,
             |vm| self.py_or_impl(other, vm),
             |vm| other.py_ror_impl(self, vm),
+            "__ror__",
             "|",
         )
     }
@@ -1680,6 +1772,7 @@ impl Value {
             vm,
             |vm| self.py_xor_impl(other, vm),
             |vm| other.py_rxor_impl(self, vm),
+            "__rxor__",
             "^",
         )
     }
@@ -1691,6 +1784,7 @@ impl Value {
             vm,
             |vm| self.py_lshift_impl(other, vm),
             |vm| other.py_rlshift_impl(self, vm),
+            "__rlshift__",
             "<<",
         )
     }
@@ -1702,6 +1796,7 @@ impl Value {
             vm,
             |vm| self.py_rshift_impl(other, vm),
             |vm| other.py_rrshift_impl(self, vm),
+            "__rrshift__",
             ">>",
         )
     }
@@ -1713,9 +1808,10 @@ impl Value {
         vm: &mut VM<'_>,
         direct: impl FnOnce(&mut VM<'_>) -> RunResult<Option<Self>>,
         reflected: impl FnOnce(&mut VM<'_>) -> RunResult<Option<Self>>,
+        reflected_dunder: &'static str,
         operator: &'static str,
     ) -> RunResult<Self> {
-        if let Some(result) = self.binary_op_result(other, vm, direct, reflected)? {
+        if let Some(result) = self.binary_op_result(other, vm, direct, reflected, reflected_dunder)? {
             Ok(result)
         } else {
             let lhs_type = self.py_type(vm);
@@ -1735,7 +1831,9 @@ impl Value {
         }
     }
 
-    /// Tries numeric slots, suppressing reflected dispatch between instances of the same class.
+    /// Tries numeric slots, suppressing reflected dispatch between instances of
+    /// the same class, and trying the reflected slot first when the right
+    /// operand's class is a subclass overriding it, as CPython does.
     /// Builtin representations still need both sides: an immediate `int` can
     /// delegate to a heap `LongInt` even though both have Python type `int`.
     fn binary_op_result(
@@ -1744,10 +1842,16 @@ impl Value {
         vm: &mut VM<'_>,
         direct: impl FnOnce(&mut VM<'_>) -> RunResult<Option<Self>>,
         reflected: impl FnOnce(&mut VM<'_>) -> RunResult<Option<Self>>,
+        reflected_dunder: &'static str,
     ) -> RunResult<Option<Self>> {
-        if let Some(result) = direct(vm)? {
+        if subclass_overrides(self, other, Some(reflected_dunder), vm) {
+            match reflected(vm)? {
+                Some(result) => Ok(Some(result)),
+                None => direct(vm),
+            }
+        } else if let Some(result) = direct(vm)? {
             Ok(Some(result))
-        } else if matches!(self.py_type(vm), Type::Instance(_)) && self.py_type(vm) == other.py_type(vm) {
+        } else if self.is_instance(vm.heap) && self.py_type(vm) == other.py_type(vm) {
             Ok(None)
         } else {
             reflected(vm)
@@ -1799,6 +1903,7 @@ impl Value {
             Self::Int(v) => Self::Int(*v),
             Self::Float(v) => Self::Float(*v),
             Self::Builtin(b) => Self::Builtin(*b),
+            Self::NativeMethod(method) => Self::NativeMethod(*method),
             Self::ModuleFunction(mf) => Self::ModuleFunction(*mf),
             Self::DefFunction(f) => Self::DefFunction(*f),
             Self::InternString(s) => Self::InternString(*s),
@@ -1870,18 +1975,40 @@ impl Value {
         }
     }
 
-    /// Returns a string name that can outlive a heap borrow.
-    /// Copies heap-backed text; returns `None` for non-string values.
-    pub fn as_either_str(&self, heap: &Heap) -> Option<EitherStr> {
+    /// Retains a string identity without copying its text. The caller owns the result
+    /// and must transfer it into a heap object or release it with `drop_with`.
+    pub fn clone_either_str(&self, heap: &Heap) -> Option<EitherStr> {
         match self {
             Self::InternString(id) => Some(EitherStr::Interned(*id)),
             Self::InlineString(text) => Some(EitherStr::Inline(*text)),
             Self::Ref(heap_id) => match heap.get(*heap_id) {
-                HeapData::Str(s) => Some(EitherStr::Heap(s.as_str().to_owned())),
+                HeapData::Str(_) => {
+                    heap.inc_ref(*heap_id);
+                    Some(EitherStr::Heap(*heap_id))
+                }
                 _ => None,
             },
             _ => None,
         }
+    }
+
+    /// Borrows the contents of interned or heap-allocated bytes.
+    pub(crate) fn as_bytes<'a>(&self, vm: &'a VM<'_>) -> Option<&'a [u8]> {
+        self.as_bytes_heap(vm.heap, vm.interns)
+    }
+
+    /// [`as_bytes`](Self::as_bytes) for callers with a separate heap and intern table.
+    pub(crate) fn as_bytes_heap<'a>(&self, heap: &'a Heap, interns: &'a Interns) -> Option<&'a [u8]> {
+        match self {
+            Self::InternBytes(id) => Some(interns.get_bytes(*id)),
+            _ => self.get_as::<Bytes>(heap).map(Bytes::as_slice),
+        }
+    }
+
+    /// Borrows a bytes argument or raises the buffer protocol's type error.
+    pub(crate) fn try_as_bytes<'a>(&self, vm: &'a VM<'_>) -> RunResult<&'a [u8]> {
+        self.as_bytes(vm)
+            .ok_or_else(|| ExcType::type_error_bytes_like(self.py_type_name(vm)))
     }
 
     /// Borrows string contents without allocating, or returns `None` for non-strings.
@@ -1894,24 +2021,20 @@ impl Value {
         match self {
             Self::InternString(string_id) => Some(interns.get_str(*string_id)),
             Self::InlineString(text) => Some(text.as_str()),
-            Self::Ref(heap_id) => match heap.get(*heap_id) {
-                HeapData::Str(s) => Some(s.as_str()),
-                _ => None,
-            },
-            _ => None,
+            _ => self.get_as::<HeapStr>(heap).map(HeapStr::as_str),
         }
     }
 
     /// Borrows string contents, or raises `TypeError` with `expected string, not <type>`.
-    pub(crate) fn try_to_str<'a>(&'a self, vm: &'a VM<'_>) -> RunResult<&'a str> {
-        self.try_to_str_heap(vm.heap, vm.interns)
+    pub(crate) fn try_as_str<'a>(&'a self, vm: &'a VM<'_>) -> RunResult<&'a str> {
+        self.try_as_str_heap(vm.heap, vm.interns)
     }
 
-    /// [`try_to_str`](Self::try_to_str) for contexts without a `&VM` — takes `heap` and
+    /// [`try_as_str`](Self::try_as_str) for contexts without a `&VM` — takes `heap` and
     /// `interns` separately so callers can keep a disjoint `&mut` borrow of
     /// another `VM` field alive (e.g. resolving a `str` `Value` produced by
     /// `py_str` while writing it to `vm.print_writer`).
-    pub(crate) fn try_to_str_heap<'a>(&'a self, heap: &'a Heap, interns: &'a Interns) -> RunResult<&'a str> {
+    pub(crate) fn try_as_str_heap<'a>(&'a self, heap: &'a Heap, interns: &'a Interns) -> RunResult<&'a str> {
         self.as_str_heap(heap, interns).ok_or_else(|| {
             ExcType::type_error(format!(
                 "expected string, not {}",
@@ -1936,7 +2059,7 @@ impl Value {
     /// `__call__` enables the protocol even when that member is not callable.
     pub(crate) fn is_callable(&self, vm: &VM<'_>) -> bool {
         match self {
-            Self::Builtin(_) | Self::ModuleFunction(_) | Self::DefFunction(_) => true,
+            Self::Builtin(_) | Self::ModuleFunction(_) | Self::NativeMethod(_) | Self::DefFunction(_) => true,
             Self::Ref(id) => match vm.heap.get(*id) {
                 HeapData::Instance(instance) => class_defines(instance.class(), "__call__", vm),
                 value => value.is_callable(),
@@ -1964,9 +2087,7 @@ pub(crate) fn eq_i64(a: i64, other: &Value, vm: &VM<'_>) -> Option<bool> {
         Value::Int(b) => Some(a == *b),
         Value::Bool(b) => Some(a == i64::from(*b)),
         Value::Float(f) => Some(i64_cmp_f64(a, *f) == Some(Ordering::Equal)),
-        Value::InternLongInt(id) => Some(bigint_eq_i64(vm.interns.get_long_int(*id), a)),
-        Value::Ref(id) if let HeapData::LongInt(li) = vm.heap.get(*id) => Some(bigint_eq_i64(li.inner(), a)),
-        _ => None,
+        _ => other.as_long_int(vm).map(|big| bigint_eq_i64(big, a)),
     }
 }
 
@@ -1976,9 +2097,7 @@ pub(crate) fn eq_f64(f: f64, other: &Value, vm: &VM<'_>) -> Option<bool> {
         Value::Float(o) => Some(f == *o),
         Value::Int(o) => Some(i64_cmp_f64(*o, f) == Some(Ordering::Equal)),
         Value::Bool(o) => Some(i64_cmp_f64(i64::from(*o), f) == Some(Ordering::Equal)),
-        Value::InternLongInt(id) => Some(bigint_eq_f64(vm.interns.get_long_int(*id), f)),
-        Value::Ref(id) if let HeapData::LongInt(li) = vm.heap.get(*id) => Some(bigint_eq_f64(li.inner(), f)),
-        _ => None,
+        _ => other.as_long_int(vm).map(|big| bigint_eq_f64(big, f)),
     }
 }
 
@@ -1990,9 +2109,7 @@ pub(crate) fn eq_bigint(b: &BigInt, other: &Value, vm: &VM<'_>) -> Option<bool> 
         Value::Int(o) => Some(bigint_eq_i64(b, *o)),
         Value::Bool(o) => Some(bigint_eq_i64(b, i64::from(*o))),
         Value::Float(f) => Some(bigint_eq_f64(b, *f)),
-        Value::InternLongInt(id) => Some(b == vm.interns.get_long_int(*id)),
-        Value::Ref(id) if let HeapData::LongInt(li) = vm.heap.get(*id) => Some(b == li.inner()),
-        _ => None,
+        _ => other.as_long_int(vm).map(|big| b == big),
     }
 }
 
@@ -2008,22 +2125,25 @@ pub(crate) fn eq_str(s: &str, other: &Value, vm: &VM<'_>) -> Option<bool> {
 
 /// `b == other`, resolving the other operand from interned or heap bytes.
 pub(crate) fn eq_bytes(b: &[u8], other: &Value, vm: &VM<'_>) -> Option<bool> {
-    match other {
-        Value::InternBytes(id) => Some(b == vm.interns.get_bytes(*id)),
-        Value::Ref(id) if let HeapData::Bytes(o) = vm.heap.get(*id) => Some(b == o.as_slice()),
-        _ => None,
-    }
+    other.as_bytes(vm).map(|bytes| b == bytes)
 }
 
-/// A string name that can outlive a heap borrow.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Owned string identity for names retained by objects.
+///
+/// Heap references must be released through `DropWithContext` or enumerated by
+/// the containing object's `HeapItem` implementation. Cloning retains the identity.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum EitherStr {
     /// Interned string identifier (cheap comparisons and no allocation).
     Interned(StringId),
     /// Short UTF-8 string stored without a heap allocation.
     Inline(InlineStr),
-    /// Heap-owned string extracted from a `str` object.
-    Heap(String),
+    /// Owned reference to a heap `Str`.
+    #[serde(rename = "Ref")]
+    Heap(HeapId),
+    /// Legacy copied text, replaced before the restored session is used.
+    #[serde(rename = "Heap", skip_serializing)]
+    LegacyText(Box<str>),
 }
 
 impl From<StringId> for EitherStr {
@@ -2032,94 +2152,81 @@ impl From<StringId> for EitherStr {
     }
 }
 
-/// Converts owned text without assuming an executor-local intern ID.
-impl From<String> for EitherStr {
-    fn from(s: String) -> Self {
-        Self::Heap(s)
+impl<C: ContainsHeap> DropWithContext<C> for EitherStr {
+    fn drop_with(self, ctx: &mut C) {
+        self.into_value().drop_with(ctx);
     }
 }
 
 impl EitherStr {
-    /// Returns an owned string value, preserving interned names.
-    pub(crate) fn as_value(&self, heap: &Heap) -> Value {
-        match self {
-            Self::Interned(id) => Value::InternString(*id),
-            Self::Inline(text) => Value::InlineString(*text),
-            Self::Heap(text) => allocate_string(text.as_str(), heap),
+    /// Allocates a name supplied from outside the interpreter.
+    pub fn new(text: impl AsRef<str> + Into<Box<str>>, heap: &Heap) -> Self {
+        match Value::from_str(text, heap) {
+            Value::InternString(id) => Self::Interned(id),
+            Value::InlineString(text) => Self::Inline(text),
+            value @ Value::Ref(_) => Self::Heap(value.into_ref_id().expect("matched a heap reference")),
+            _ => unreachable!("Value::from_str always returns a string"),
         }
     }
 
-    /// Returns the keyword text for error messages or comparisons.
-    pub fn as_str<'a>(&'a self, interns: &'a Interns) -> &'a str {
+    /// Retains this name's identity for another owner.
+    pub fn clone_with_heap(&self, heap: &impl ContainsHeap) -> Self {
+        match self {
+            Self::Interned(id) => Self::Interned(*id),
+            Self::Inline(text) => Self::Inline(*text),
+            Self::Heap(id) => {
+                heap.heap().inc_ref(*id);
+                Self::Heap(*id)
+            }
+            Self::LegacyText(_) => unreachable!("dump names must be upgraded before use"),
+        }
+    }
+
+    /// Transfers ownership to a Python value without copying text.
+    pub fn into_value(self) -> Value {
+        match self {
+            Self::Interned(id) => Value::InternString(id),
+            Self::Inline(text) => Value::InlineString(text),
+            Self::Heap(id) => Value::Ref(id),
+            Self::LegacyText(_) => unreachable!("dump names must be upgraded before use"),
+        }
+    }
+
+    /// The owned heap edge, for traversal by the containing object's GC implementation.
+    pub fn heap_id(&self) -> Option<HeapId> {
+        match self {
+            Self::Interned(_) | Self::Inline(_) | Self::LegacyText(_) => None,
+            Self::Heap(id) => Some(*id),
+        }
+    }
+
+    /// Enumerates the owned reference for iterative destruction.
+    pub fn py_dec_ref_ids(&self, stack: &mut Vec<HeapId>) {
+        if let Some(id) = self.heap_id() {
+            stack.push(id);
+        }
+    }
+
+    /// Borrows a stored name for error messages or comparisons.
+    pub fn as_str<'a>(&'a self, heap: &'a Heap, interns: &'a Interns) -> &'a str {
         match self {
             Self::Interned(id) => interns.get_str(*id),
             Self::Inline(text) => text.as_str(),
-            Self::Heap(s) => s.as_str(),
+            Self::Heap(id) => match heap.get(*id) {
+                HeapData::Str(s) => s.as_str(),
+                _ => unreachable!("EitherStr always holds a str"),
+            },
+            Self::LegacyText(_) => unreachable!("dump names must be upgraded before use"),
         }
     }
 
-    /// The text as a `Cow` that outlives heap borrows, for error messages
-    /// formatted after `drop_with` cleanup.
-    pub fn to_cow<'i>(&self, interns: &'i Interns) -> Cow<'i, str> {
+    /// The text as a `Cow` borrowing only `interns`, so it outlives heap
+    /// borrows — error messages format the name after `drop_with` cleanup.
+    pub fn to_cow<'i>(&self, heap: &Heap, interns: &'i Interns) -> Cow<'i, str> {
         match self {
             Self::Interned(id) => Cow::Borrowed(interns.get_str(*id)),
-            Self::Inline(text) => Cow::Owned(text.as_str().to_owned()),
-            Self::Heap(s) => Cow::Owned(s.clone()),
-        }
-    }
-
-    /// Re-resolves a runtime string to its interned id when the interner knows it.
-    ///
-    /// Looks up existing IDs for builtin attribute dispatch without growing the interner.
-    #[must_use]
-    pub fn resolve_interned(self, interns: &Interns) -> Self {
-        match self {
-            Self::Heap(s) => match interns.get_string_id_by_name(&s) {
-                Some(id) => Self::Interned(id),
-                None => Self::Heap(s),
-            },
-            Self::Inline(text) => match interns.get_string_id_by_name(text.as_str()) {
-                Some(id) => Self::Interned(id),
-                None => self,
-            },
-            already @ Self::Interned(_) => already,
-        }
-    }
-
-    /// Checks whether this keyword matches the given interned identifier.
-    pub fn matches(&self, target: StringId, interns: &Interns) -> bool {
-        match self {
-            Self::Interned(id) => *id == target,
-            Self::Inline(text) => text.as_bytes() == interns.get_str(target).as_bytes(),
-            Self::Heap(s) => s == interns.get_str(target),
-        }
-    }
-
-    /// Returns the `StringId` if this is an interned attribute.
-    #[inline]
-    pub fn string_id(&self) -> Option<StringId> {
-        match self {
-            Self::Interned(id) => Some(*id),
-            Self::Inline(_) | Self::Heap(_) => None,
-        }
-    }
-
-    /// Returns the static classification of this name, if recognized.
-    #[inline]
-    pub fn static_string(&self, interns: &Interns) -> Option<StaticStrings> {
-        match self {
-            Self::Interned(id) => interns.static_string(*id),
-            Self::Inline(text) => StaticStrings::from_str(text.as_str()).ok(),
-            Self::Heap(value) => StaticStrings::from_str(value).ok(),
-        }
-    }
-
-    /// Returns owned text, reusing an existing `String` when possible.
-    pub fn into_string(self, interns: &Interns) -> String {
-        match self {
-            Self::Interned(id) => interns.get_str(id).to_owned(),
-            Self::Inline(text) => text.as_str().to_owned(),
-            Self::Heap(s) => s,
+            Self::Inline(_) | Self::Heap(_) => Cow::Owned(self.as_str(heap, interns).to_owned()),
+            Self::LegacyText(_) => unreachable!("dump names must be upgraded before use"),
         }
     }
 }
@@ -2348,17 +2455,13 @@ pub(crate) fn py_float_mod(a: f64, b: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use monty_types::{PrintWriter, ResourceTracker};
+    use monty_types::ResourceTracker;
     use num_bigint::BigInt;
 
     use super::*;
     use crate::{
-        heap::HeapReader,
         run::{Program, SessionTables},
-        types::{
-            LongInt,
-            str::{allocate_string_no_interning, allocate_string_on_heap},
-        },
+        types::{LongInt, str::allocate_string_on_heap},
     };
 
     #[test]
@@ -2370,23 +2473,15 @@ mod tests {
     fn inline_string_capacity_is_fifteen_utf8_bytes() {
         let mut heap = Heap::new(16, ResourceTracker::default());
         for text in ["123456789012345", "ééééééabc"] {
-            for value in [
-                allocate_string(text.to_owned(), &heap),
-                allocate_string_no_interning(text.to_owned(), &heap),
-            ] {
-                assert!(matches!(value, Value::InlineString(_)));
-                assert_eq!(value.inline_str(), Some(text));
-                value.drop_with(&mut heap);
-            }
+            let value = Value::from_str(text.to_owned(), &heap);
+            assert!(matches!(value, Value::InlineString(_)));
+            assert_eq!(value.inline_str(), Some(text));
+            value.drop_with(&mut heap);
         }
         for text in ["1234567890123456", "ééééééabcd"] {
-            for value in [
-                allocate_string(text.to_owned(), &heap),
-                allocate_string_no_interning(text.to_owned(), &heap),
-            ] {
-                assert!(matches!(value, Value::Ref(_)));
-                value.drop_with(&mut heap);
-            }
+            let value = Value::from_str(text.to_owned(), &heap);
+            assert!(matches!(value, Value::Ref(_)));
+            value.drop_with(&mut heap);
         }
     }
 
@@ -2414,45 +2509,50 @@ mod tests {
     }
 
     #[test]
-    fn as_either_str_keeps_inline_text_inline() {
-        let heap = Heap::new(16, ResourceTracker::default());
-        let value = allocate_string("abcdefghijklmno".to_owned(), &heap);
+    fn clone_either_str_keeps_inline_text_inline() {
+        let mut heap = Heap::new(16, ResourceTracker::default());
+        let value = Value::from_str("abcdefghijklmno".to_owned(), &heap);
 
-        let name = value.as_either_str(&heap).unwrap();
+        let name = value.clone_either_str(&heap).unwrap();
         assert!(matches!(name, EitherStr::Inline(_)));
-        assert_eq!(name.as_str(&Interns::default()), "abcdefghijklmno");
+        assert_eq!(name.as_str(&heap, &Interns::default()), "abcdefghijklmno");
+        name.drop_with(&mut heap);
+        value.drop_with(&mut heap);
     }
 
     #[test]
     fn inline_attribute_names_resolve_without_inserting() {
         let mut heap = Heap::new(16, ResourceTracker::default());
-        let interns = Interns::default();
-        let start = interns.intern_static(StaticStrings::Start);
-        let value = allocate_string("start".to_owned(), &heap);
-        let name = value.as_either_str(&heap).unwrap();
-        assert!(name.matches(start, &interns));
-        assert_eq!(name.string_id(), None);
-        assert_eq!(name.static_string(&interns), interns.static_string(start));
-        assert!(matches!(name.to_cow(&interns), Cow::Owned(text) if text == "start"));
-        assert!(matches!(name.resolve_interned(&interns), EitherStr::Interned(id) if id == start));
-        value.drop_with(&mut heap);
+        let mut tables = SessionTables::default();
+        let program = Program::for_tests();
+        program.with_test_vm(&mut heap, &mut tables, |vm| {
+            let start = vm.interns.intern_static(StaticStrings::Start);
+            let value = Value::from_str("start", vm.heap);
+            defer_drop!(value, vm);
+            let name = PyStr::from_value(value, vm).unwrap();
+            assert!(name.matches(start, vm));
+            assert!(matches!(name, PyStr::Inline(_)));
+            assert_eq!(name.static_string(vm), vm.interns.static_string(start));
+            assert!(matches!(name.resolve_interned(vm), PyStr::Interned(id) if id == start));
 
-        let value = allocate_string("zzq".to_owned(), &heap);
-        let name = value.as_either_str(&heap).unwrap().resolve_interned(&interns);
-        assert!(matches!(name, EitherStr::Inline(_)));
-        assert!(!name.matches(start, &interns));
-        assert_eq!(name.static_string(&interns), None);
-        assert_eq!(name.into_string(&interns), "zzq");
-        assert!(interns.get_string_id_by_name("zzq").is_none());
-        value.drop_with(&mut heap);
+            let value = Value::from_str("zzq", vm.heap);
+            defer_drop!(value, vm);
+            let name = PyStr::from_value(value, vm).unwrap().resolve_interned(vm);
+            assert!(matches!(name, PyStr::Inline(_)));
+            assert!(!name.matches(start, vm));
+            assert_eq!(name.static_string(vm), None);
+            assert_eq!(name.as_str(vm), "zzq");
+            assert!(vm.interns.get_string_id_by_name("zzq").is_none());
+            drop(name);
 
-        for text in ["start", "a_name_longer_than_inline"] {
-            let value = allocate_string_on_heap(text, &heap);
-            let name = value.as_either_str(&heap).unwrap().resolve_interned(&interns);
-            assert_eq!(name.as_str(&interns), text);
-            assert_eq!(name.string_id(), (text == "start").then_some(start));
-            value.drop_with(&mut heap);
-        }
+            for text in ["start", "a_name_longer_than_inline"] {
+                let value = allocate_string_on_heap(text, vm.heap);
+                defer_drop!(value, vm);
+                let name = PyStr::from_value(value, vm).unwrap().resolve_interned(vm);
+                assert_eq!(name.as_str(vm), text);
+                assert_eq!(matches!(name, PyStr::Interned(_)), text == "start");
+            }
+        });
     }
 
     /// Tests that `as_index()` correctly handles a LongInt containing an i64-fitting value.
@@ -2467,10 +2567,7 @@ mod tests {
 
         let mut tables = SessionTables::default();
         let program = Program::for_tests();
-        let result = HeapReader::with(&mut heap, &mut (&program, &mut tables), |reader, (program, tables)| {
-            let mut vm = VM::new(Vec::new(), tables, program, reader, PrintWriter::Disabled);
-            value.as_index(&mut vm, Type::List)
-        });
+        let result = program.with_test_vm(&mut heap, &mut tables, |vm| value.as_index(vm, Type::List));
         assert_eq!(result.unwrap(), 42);
         value.drop_with(&mut heap);
     }
@@ -2483,10 +2580,7 @@ mod tests {
 
         let mut tables = SessionTables::default();
         let program = Program::for_tests();
-        let result = HeapReader::with(&mut heap, &mut (&program, &mut tables), |reader, (program, tables)| {
-            let mut vm = VM::new(Vec::new(), tables, program, reader, PrintWriter::Disabled);
-            value.as_index(&mut vm, Type::List)
-        });
+        let result = program.with_test_vm(&mut heap, &mut tables, |vm| value.as_index(vm, Type::List));
         assert_eq!(result.unwrap(), -100);
         value.drop_with(&mut heap);
     }
@@ -2501,10 +2595,7 @@ mod tests {
 
         let mut tables = SessionTables::default();
         let program = Program::for_tests();
-        let result = HeapReader::with(&mut heap, &mut (&program, &mut tables), |reader, (program, tables)| {
-            let mut vm = VM::new(Vec::new(), tables, program, reader, PrintWriter::Disabled);
-            value.as_index(&mut vm, Type::List)
-        });
+        let result = program.with_test_vm(&mut heap, &mut tables, |vm| value.as_index(vm, Type::List));
         assert!(result.is_err());
         value.drop_with(&mut heap);
     }
@@ -2519,10 +2610,7 @@ mod tests {
 
         let mut tables = SessionTables::default();
         let program = Program::for_tests();
-        let result = HeapReader::with(&mut heap, &mut (&program, &mut tables), |reader, (program, tables)| {
-            let mut vm = VM::new(Vec::new(), tables, program, reader, PrintWriter::Disabled);
-            value.as_int(&mut vm)
-        });
+        let result = program.with_test_vm(&mut heap, &mut tables, |vm| value.as_int(vm));
         assert_eq!(result.unwrap(), 12345);
         value.drop_with(&mut heap);
     }
@@ -2536,10 +2624,7 @@ mod tests {
 
         let mut tables = SessionTables::default();
         let program = Program::for_tests();
-        let result = HeapReader::with(&mut heap, &mut (&program, &mut tables), |reader, (program, tables)| {
-            let mut vm = VM::new(Vec::new(), tables, program, reader, PrintWriter::Disabled);
-            value.as_int(&mut vm)
-        });
+        let result = program.with_test_vm(&mut heap, &mut tables, |vm| value.as_int(vm));
         assert!(result.is_err());
         value.drop_with(&mut heap);
     }
@@ -2552,10 +2637,7 @@ mod tests {
 
         let mut tables = SessionTables::default();
         let program = Program::for_tests();
-        let result = HeapReader::with(&mut heap, &mut (&program, &mut tables), |reader, (program, tables)| {
-            let mut vm = VM::new(Vec::new(), tables, program, reader, PrintWriter::Disabled);
-            value.as_index(&mut vm, Type::List)
-        });
+        let result = program.with_test_vm(&mut heap, &mut tables, |vm| value.as_index(vm, Type::List));
         assert_eq!(result.unwrap(), i64::MAX);
         value.drop_with(&mut heap);
     }
@@ -2568,10 +2650,7 @@ mod tests {
 
         let mut tables = SessionTables::default();
         let program = Program::for_tests();
-        let result = HeapReader::with(&mut heap, &mut (&program, &mut tables), |reader, (program, tables)| {
-            let mut vm = VM::new(Vec::new(), tables, program, reader, PrintWriter::Disabled);
-            value.as_index(&mut vm, Type::List)
-        });
+        let result = program.with_test_vm(&mut heap, &mut tables, |vm| value.as_index(vm, Type::List));
         assert_eq!(result.unwrap(), i64::MIN);
         value.drop_with(&mut heap);
     }
@@ -2585,10 +2664,7 @@ mod tests {
 
         let mut tables = SessionTables::default();
         let program = Program::for_tests();
-        let result = HeapReader::with(&mut heap, &mut (&program, &mut tables), |reader, (program, tables)| {
-            let mut vm = VM::new(Vec::new(), tables, program, reader, PrintWriter::Disabled);
-            value.as_index(&mut vm, Type::List)
-        });
+        let result = program.with_test_vm(&mut heap, &mut tables, |vm| value.as_index(vm, Type::List));
         assert!(result.is_err());
         value.drop_with(&mut heap);
     }
@@ -2602,10 +2678,7 @@ mod tests {
 
         let mut tables = SessionTables::default();
         let program = Program::for_tests();
-        let result = HeapReader::with(&mut heap, &mut (&program, &mut tables), |reader, (program, tables)| {
-            let mut vm = VM::new(Vec::new(), tables, program, reader, PrintWriter::Disabled);
-            value.as_index(&mut vm, Type::List)
-        });
+        let result = program.with_test_vm(&mut heap, &mut tables, |vm| value.as_index(vm, Type::List));
         assert!(result.is_err());
         value.drop_with(&mut heap);
     }

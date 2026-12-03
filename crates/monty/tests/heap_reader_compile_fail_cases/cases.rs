@@ -36,11 +36,11 @@ use crate::bytecode::VM;
 #[cfg(heap_reader_compile_fail_test_smuggle_heap_read)]
 use crate::types::List;
 #[cfg(heap_reader_compile_fail_test_heap_mutation_while_reading)]
-use crate::types::str::allocate_string;
+use crate::value::Value;
 
 /// Must not compile: allocating on the heap while holding a reference derived from `HeapRead::get`.
 ///
-/// `a.get(heap)` borrows `heap` immutably, and the resulting slice keeps that borrow alive.
+/// `a.get(heap)` borrows `heap` immutably, and the sequence view keeps that borrow alive.
 /// `heap.heap_mut().allocate(...)` requires mutable access to `heap`, which
 /// conflicts with the live immutable borrow.
 ///
@@ -52,9 +52,9 @@ fn heap_mutation_while_reading(list_id: HeapId, heap: &mut Heap) {
             HeapReadOutput::List(list) => list,
             _ => unreachable!(),
         };
-        let slice = a.get(heap).as_slice();
-        let _ = allocate_string("boom", heap.heap_mut());
-        let _ = slice.len();
+        let items = a.get(heap).items();
+        let _ = Value::from_str("boom", heap.heap_mut());
+        let _ = items.len();
     });
 }
 
@@ -96,7 +96,7 @@ fn dec_ref_while_reading(list_id: HeapId, heap: &mut Heap) {
         };
         let list_ref = a.get(heap);
         heap.heap_mut().dec_ref(list_id);
-        let _ = list_ref.as_slice().len();
+        let _ = list_ref.len();
     });
 }
 
@@ -122,7 +122,7 @@ fn smuggle_heap_read(list_id: HeapId, heap: &mut Heap) {
 /// Must not compile: heap mutation inside a `.map()` closure while iterating over
 /// data derived from `HeapRead::get`.
 ///
-/// The iterator borrows the slice (which keeps `heap` immutably borrowed), and the
+/// The iterator borrows the list (which keeps `heap` immutably borrowed), and the
 /// closure attempts to capture `heap` for mutable access.
 ///
 /// Expected: E0500 (closure requires unique access to `*heap` but it is already borrowed)
@@ -133,10 +133,9 @@ fn mutation_in_map_closure(list_id: HeapId, other_id: HeapId, heap: &mut Heap) {
             HeapReadOutput::List(list) => list,
             _ => unreachable!(),
         };
-        let result: Vec<bool> = a
-            .get(heap)
-            .as_slice()
-            .iter()
+        let items = a.get(heap).items();
+
+        let result: Vec<bool> = items
             .map(|_v| {
                 heap.heap_mut().dec_ref(other_id);
                 true
@@ -152,6 +151,7 @@ fn mutation_in_map_closure(list_id: HeapId, other_id: HeapId, heap: &mut Heap) {
 /// quantified. Returning a value containing `'h` would require it to satisfy any
 /// caller-chosen lifetime — in particular `'static`, as in this test — which is
 /// impossible because the heap reader is bound to the with-call's stack frame.
+/// The other VM inputs come from outside the closure.
 ///
 /// Expected: a borrow-check error preventing the VM from escaping.
 #[cfg(heap_reader_compile_fail_test_smuggle_vm)]
@@ -159,12 +159,11 @@ fn smuggle_vm(
     heap: &mut Heap,
     tables: &'static mut crate::run::SessionTables,
     program: &'static crate::run::Program,
+    state: &'static mut crate::bytecode::ExecutionState,
 ) -> VM<'static> {
-    HeapReader::with(
-        heap,
-        &mut (tables, monty_types::PrintWriter::Disabled),
-        |reader, (tables, print)| VM::new(Vec::new(), tables, program, reader, print.reborrow()),
-    )
+    HeapReader::with(heap, &mut (tables, state), |reader, (tables, state)| {
+        VM::new(state, tables, program, reader, monty_types::PrintWriter::Disabled)
+    })
 }
 
 /// Must not compile: smuggling an outer `HeapReader` into an inner
